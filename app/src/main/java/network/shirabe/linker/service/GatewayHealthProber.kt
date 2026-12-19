@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
@@ -18,6 +19,7 @@ import network.shirabe.linker.core.WifiDiscoveryResult
 import network.shirabe.linker.core.WifiDiscoverySource
 import network.shirabe.linker.core.WifiShellOutputParser
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
@@ -79,7 +81,16 @@ class GatewayHealthProber(context: Context) {
         val isOnWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
 
         val ssid = if (isOnWifi) readCurrentSsid(caps) else null
-        val localIp = if (isOnWifi) currentWifiIpv4() else ""
+        val linkProps = if (isOnWifi) {
+            activeNetwork?.let { runCatching { cm.getLinkProperties(it) }.getOrNull() }
+        } else {
+            null
+        }
+        val localIp = if (isOnWifi) {
+            extractWifiIpv4(linkProps).ifEmpty { currentWifiIpv4() }
+        } else {
+            ""
+        }
 
         WifiEnvironmentSnapshot(
             isOnWifi = isOnWifi,
@@ -223,6 +234,32 @@ class GatewayHealthProber(context: Context) {
             return unquoted
         }
 
+        /**
+         * Extracts the primary non-loopback, non-link-local IPv4 address from [addresses]
+         * (e.g., from Android [LinkProperties.getLinkAddresses]), preferring site-local LAN IPv4.
+         */
+        fun extractPreferredIpv4(addresses: Iterable<InetAddress>): String {
+            var fallback = ""
+            for (addr in addresses) {
+                if (addr !is Inet4Address || addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                val ip = addr.hostAddress?.trim().orEmpty()
+                if (ip.isEmpty()) continue
+                if (addr.isSiteLocalAddress) {
+                    return ip
+                }
+                if (fallback.isEmpty()) {
+                    fallback = ip
+                }
+            }
+            return fallback
+        }
+
+        /** Extracts the live Wi-Fi IPv4 address from Android [LinkProperties.getLinkAddresses]. */
+        fun extractWifiIpv4(linkProperties: LinkProperties?): String {
+            val addrs = linkProperties?.linkAddresses?.mapNotNull { it.address } ?: return ""
+            return extractPreferredIpv4(addrs)
+        }
+
         fun currentWifiIpv4(): String {
             return try {
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return ""
@@ -234,7 +271,7 @@ class GatewayHealthProber(context: Context) {
                     val addrs = nif.inetAddresses
                     while (addrs.hasMoreElements()) {
                         val addr = addrs.nextElement()
-                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                             val ip = addr.hostAddress.orEmpty()
                             if (name.startsWith("wlan") || name.startsWith("wifi")) {
                                 return ip

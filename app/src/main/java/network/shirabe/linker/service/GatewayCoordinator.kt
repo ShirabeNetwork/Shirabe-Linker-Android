@@ -20,8 +20,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import network.shirabe.linker.BuildConfig
 import network.shirabe.linker.core.AppIconVariant
+import network.shirabe.linker.core.CompanionHeartbeatPolicy
+import network.shirabe.linker.core.CompanionHeartbeatTrigger
 import network.shirabe.linker.core.CompanionLocale
 import network.shirabe.linker.core.CompanionQRPayload
 import network.shirabe.linker.core.GatewayHostProfile
@@ -52,6 +55,8 @@ import network.shirabe.linker.proxy.SystemProxyController
 import rikka.shizuku.Shizuku
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class GatewayUiState(
     val hosts: List<GatewayHostProfile> = emptyList(),
@@ -119,8 +124,23 @@ class GatewayCoordinator(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val reconcileMutex = Mutex()
+    private val syncMutex = Mutex()
     private val selfHeal = SelfHealStateMachine()
     private val activeSessions = ConcurrentHashMap<String, ActiveKirikaSession>()
+    private val lastReportedIpv4ByHost = ConcurrentHashMap<String, String>()
+    private val lastReportedSsidByHost = ConcurrentHashMap<String, String>()
+    private val lastSyncAttemptByHost = ConcurrentHashMap<String, Long>()
+    private val lastSyncedReconnectGenByHost = ConcurrentHashMap<String, Long>()
+    private val wifiReconnectGeneration = AtomicLong(0L)
+    private val hasInspectedWifiOnce = AtomicBoolean(false)
+    private val monitorServiceRunning = AtomicBoolean(false)
+
+    val isMonitorServiceActive: Boolean
+        get() = monitorServiceRunning.get()
+
+    fun setMonitorServiceActive(active: Boolean) {
+        monitorServiceRunning.set(active)
+    }
 
     private var pairingJob: Job? = null
     private var toastJob: Job? = null
@@ -312,6 +332,41 @@ class GatewayCoordinator(
         }
     }
 
+    suspend fun handleWifiReconnected(observedIpv4: String? = null) {
+        wifiReconnectGeneration.incrementAndGet()
+        reconcileProxyAndProbe(
+            forceApplyIfHealthy = false,
+            observedIpv4Hint = observedIpv4,
+        )
+    }
+
+    suspend fun handleWifiLinkPropertiesChanged(observedIpv4: String?) {
+        val cleanIp = observedIpv4?.trim().orEmpty()
+        val snapshot = _state.value
+        val host = snapshot.activeHost
+        val lastKnownIp = host?.let { h ->
+            lastReportedIpv4ByHost[h.id]?.trim()?.takeIf { it.isNotEmpty() }
+                ?: h.lastRegistration?.observedPeerIp?.trim()?.takeIf { it.isNotEmpty() }
+        }.orEmpty()
+        val hasPendingReconnect = host != null &&
+            wifiReconnectGeneration.get() > (lastSyncedReconnectGenByHost[host.id] ?: 0L)
+        val ipChanged = cleanIp.isEmpty() ||
+            cleanIp != snapshot.localIpv4 ||
+            (host?.pairedIdentity != null && cleanIp != lastKnownIp)
+        if (!snapshot.isOnWifi || ipChanged || hasPendingReconnect) {
+            reconcileProxyAndProbe(
+                forceApplyIfHealthy = false,
+                observedIpv4Hint = cleanIp.ifEmpty { null },
+            )
+        }
+    }
+
+    suspend fun handleAppForegroundResume() {
+        refreshPrivilegeStatus()
+        wifiReconnectGeneration.incrementAndGet()
+        reconcileProxyAndProbe(forceApplyIfHealthy = false)
+    }
+
     suspend fun handleWifiLostOrChanged() {
         reconcileProxyAndProbe(forceApplyIfHealthy = false)
     }
@@ -320,24 +375,42 @@ class GatewayCoordinator(
         reconcileProxyAndProbe(forceApplyIfHealthy = false)
     }
 
-    private suspend fun reconcileProxyAndProbe(forceApplyIfHealthy: Boolean) =
+    private suspend fun resolveCurrentSsid(
+        wifi: WifiEnvironmentSnapshot,
+        priv: ProxyPrivilegeStatus,
+    ): String? = if (wifi.isOnWifi &&
+        wifi.ssid == null &&
+        priv.shizukuBinderAlive &&
+        priv.shizukuPermissionGranted
+    ) {
+        proxyController.readCurrentWifiSsidViaShizuku()
+    } else {
+        wifi.ssid
+    }
+
+    private suspend fun reconcileProxyAndProbe(
+        forceApplyIfHealthy: Boolean,
+        observedIpv4Hint: String? = null,
+    ) = withContext(Dispatchers.IO) {
         reconcileMutex.withLock {
+            val previousIsOnWifi = _state.value.isOnWifi
+            val wasInitialized = hasInspectedWifiOnce.getAndSet(true)
             val wifi = healthProber.inspectWifiEnvironment()
             val priv = proxyController.inspectStatus(_state.value.backendPreference)
-            val resolvedSsid = if (wifi.isOnWifi &&
-                wifi.ssid == null &&
-                priv.shizukuBinderAlive &&
-                priv.shizukuPermissionGranted
-            ) {
-                proxyController.readCurrentWifiSsidViaShizuku()
+            val resolvedSsid = resolveCurrentSsid(wifi, priv)
+            val effectiveIpv4 = if (wifi.isOnWifi) {
+                observedIpv4Hint?.trim()?.takeIf { it.isNotEmpty() } ?: wifi.localIpv4
             } else {
-                wifi.ssid
+                ""
+            }
+            if (wasInitialized && !previousIsOnWifi && wifi.isOnWifi) {
+                wifiReconnectGeneration.incrementAndGet()
             }
             _state.update {
                 it.copy(
                     isOnWifi = wifi.isOnWifi,
                     currentSsid = resolvedSsid,
-                    localIpv4 = wifi.localIpv4,
+                    localIpv4 = effectiveIpv4,
                     privilegeStatus = priv,
                 )
             }
@@ -396,12 +469,11 @@ class GatewayCoordinator(
                     }
                 }
                 SelfHealStateMachine.Action.RESTORE_PROXY -> {
+                    wifiReconnectGeneration.incrementAndGet()
                     if (priv.isReady && specResult.isSuccess) {
                         val res = proxyController.applyProxy(specResult.getOrThrow(), currentState.backendPreference)
                         if (!res.success) {
                             _state.update { it.copy(lastError = res.errorMessage) }
-                        } else if (host.pairedIdentity != null) {
-                            scope.launch { syncCompanionRegistration(silent = true) }
                         }
                     }
                 }
@@ -420,16 +492,34 @@ class GatewayCoordinator(
                             showToast(_state.value.t(L10nKey.STATUS_ACTIVE))
                         }
                     }
+                }
+            }
 
-                    val nowSecs = System.currentTimeMillis() / 1000L
-                    val needsSync = host.lastRegistration?.needsRefresh(nowSecs) ?: true
-                    if (snapshot.reachable &&
-                        host.pairedIdentity != null &&
-                        !_state.value.isSyncingDevice &&
-                        needsSync
-                    ) {
-                        scope.launch { syncCompanionRegistration(silent = true) }
-                    }
+            val nowSecs = System.currentTimeMillis() / 1000L
+            val currentReconnectGen = wifiReconnectGeneration.get()
+            val lastSyncedGen = lastSyncedReconnectGenByHost[host.id] ?: 0L
+            val heartbeatTrigger = CompanionHeartbeatPolicy.evaluate(
+                isOnWiFi = wifi.isOnWifi,
+                isHostReachable = snapshot.reachable,
+                hasPairedIdentity = host.pairedIdentity != null,
+                currentWifiIpv4 = effectiveIpv4,
+                currentSsid = resolvedSsid,
+                lastReportedIpv4 = lastReportedIpv4ByHost[host.id],
+                lastReportedSsid = lastReportedSsidByHost[host.id],
+                lastSyncAttemptUnixSecs = lastSyncAttemptByHost[host.id],
+                lastRegistration = host.lastRegistration,
+                nowUnixSecs = nowSecs,
+                wifiJustReconnected = currentReconnectGen > lastSyncedGen,
+            )
+            if (heartbeatTrigger is CompanionHeartbeatTrigger.SyncNow && !_state.value.isSyncingDevice) {
+                lastSyncAttemptByHost[host.id] = nowSecs
+                scope.launch {
+                    syncCompanionRegistration(
+                        silent = true,
+                        observedWifiIpv4 = effectiveIpv4,
+                        observedSsid = resolvedSsid,
+                        expectedHostId = host.id,
+                    )
                 }
             }
 
@@ -437,6 +527,7 @@ class GatewayCoordinator(
             _state.update { it.copy(privilegeStatus = finalPriv) }
             requestTileUpdate()
         }
+    }
 
     // MARK: - Host CRUD & QR Import
 
@@ -481,6 +572,10 @@ class GatewayCoordinator(
             doomed.pairedIdentity?.vaultPrivateKeyId?.let { vault.delete(it) }
         }
         activeSessions.remove(hostId)
+        lastReportedIpv4ByHost.remove(hostId)
+        lastReportedSsidByHost.remove(hostId)
+        lastSyncAttemptByHost.remove(hostId)
+        lastSyncedReconnectGenByHost.remove(hostId)
         _state.update { current ->
             val remaining = current.hosts.filterNot { it.id == hostId }
             val nextActive = if (current.activeHostId == hostId) remaining.firstOrNull()?.id else current.activeHostId
@@ -731,16 +826,33 @@ class GatewayCoordinator(
         }
     }
 
-    suspend fun syncCompanionRegistration(silent: Boolean = false) {
-        val current = _state.value
-        val host = current.activeHost ?: return
-        val origin = host.webUiBaseUrl ?: return
-        val identity = host.pairedIdentity ?: return
-        val privKeyRaw = vault.readBytes(identity.vaultPrivateKeyId) ?: return
+    suspend fun syncCompanionRegistration(
+        silent: Boolean = false,
+        observedWifiIpv4: String? = null,
+        observedSsid: String? = null,
+        expectedHostId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        if (silent) {
+            if (!syncMutex.tryLock()) return@withContext
+        } else {
+            syncMutex.lock()
+        }
 
-        _state.update { it.copy(isSyncingDevice = true) }
+        var syncedHostId: String? = null
         try {
+            val current = _state.value
+            val host = current.activeHost ?: return@withContext
+            if (expectedHostId != null && host.id != expectedHostId) return@withContext
+            val origin = host.webUiBaseUrl ?: return@withContext
+            val identity = host.pairedIdentity ?: return@withContext
+            val privKeyRaw = vault.readBytes(identity.vaultPrivateKeyId) ?: return@withContext
+
+            syncedHostId = host.id
+            _state.update { it.copy(isSyncingDevice = true) }
+
             val nowSecs = System.currentTimeMillis() / 1000L
+            lastSyncAttemptByHost[host.id] = nowSecs
+
             val existing = activeSessions[host.id]
             val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
             val session = if (existing != null &&
@@ -757,13 +869,21 @@ class GatewayCoordinator(
             }
 
             val wifi = healthProber.inspectWifiEnvironment()
+            val resolvedSsid = resolveCurrentSsid(wifi, _state.value.privilegeStatus)
+                ?: observedSsid?.trim()?.takeIf { it.isNotEmpty() }
+            val reportedIpv4 = if (wifi.isOnWifi) {
+                wifi.localIpv4.ifEmpty { observedWifiIpv4?.trim().orEmpty() }
+            } else {
+                ""
+            }
+            val syncedReconnectGen = wifiReconnectGeneration.get()
             val req = SelfRegisterCompanionDeviceRequestDto(
                 deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
                 deviceModel = Build.MODEL.orEmpty(),
                 osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
                 appVersion = BuildConfig.VERSION_NAME,
-                currentSsid = wifi.ssid.orEmpty(),
-                reportedLanIpv4 = wifi.localIpv4,
+                currentSsid = resolvedSsid.orEmpty(),
+                reportedLanIpv4 = reportedIpv4,
                 wantsDhcpRegistration = true,
                 requestRelayBootstrap = true,
             )
@@ -777,6 +897,18 @@ class GatewayCoordinator(
 
             val snap = resp.toSnapshot()
             val boot = resp.relayBootstrap
+            val recordedIpv4 = reportedIpv4.trim().ifEmpty { snap.observedPeerIp.trim() }
+            if (recordedIpv4.isNotEmpty()) {
+                lastReportedIpv4ByHost[host.id] = recordedIpv4
+            }
+            val recordedSsid = resolvedSsid?.trim().orEmpty()
+            if (recordedSsid.isNotEmpty()) {
+                lastReportedSsidByHost[host.id] = recordedSsid
+            }
+            lastSyncedReconnectGenByHost.compute(host.id) { _, prev ->
+                maxOf(prev ?: 0L, syncedReconnectGen)
+            }
+
             val latestHost = _state.value.hosts.firstOrNull { it.id == host.id } ?: host
             val updatedHost = latestHost.copy(
                 lastRegistration = snap,
@@ -787,17 +919,26 @@ class GatewayCoordinator(
             if (!silent) {
                 showToast(_state.value.t(L10nKey.DEVICE_SYNC_PAIRED))
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: KirikaRpcException.Unimplemented) {
+            syncedHostId?.let { hostId ->
+                val currentGen = wifiReconnectGeneration.get()
+                lastSyncedReconnectGenByHost.compute(hostId) { _, prev ->
+                    maxOf(prev ?: 0L, currentGen)
+                }
+            }
             if (!silent) {
                 _state.update { it.copy(lastError = KirikaRpcException.Unimplemented().message) }
             }
         } catch (e: Exception) {
-            activeSessions.remove(host.id)
+            syncedHostId?.let { activeSessions.remove(it) }
             if (!silent) {
                 _state.update { it.copy(lastError = e.message ?: e.javaClass.simpleName) }
             }
         } finally {
             _state.update { it.copy(isSyncingDevice = false) }
+            syncMutex.unlock()
         }
     }
 

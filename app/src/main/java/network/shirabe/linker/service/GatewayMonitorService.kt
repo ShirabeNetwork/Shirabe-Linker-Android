@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -77,6 +78,7 @@ class GatewayMonitorService : Service() {
             startForeground(NOTIFICATION_ID, initialNotification)
         }
 
+        coordinator.setMonitorServiceActive(true)
         registerWifiCallback()
         startHeartbeatLoop()
         observeStateForNotification()
@@ -87,6 +89,7 @@ class GatewayMonitorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        coordinator.setMonitorServiceActive(false)
         unregisterWifiCallback()
         monitorJob?.cancel()
         stateObserverJob?.cancel()
@@ -102,7 +105,14 @@ class GatewayMonitorService : Service() {
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                serviceScope.launch { coordinator.handleWifiLostOrChanged() }
+                serviceScope.launch { coordinator.handleWifiReconnected() }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val liveIpv4 = GatewayHealthProber.extractWifiIpv4(linkProperties)
+                serviceScope.launch {
+                    coordinator.handleWifiLinkPropertiesChanged(liveIpv4.ifEmpty { null })
+                }
             }
 
             override fun onLost(network: Network) {
