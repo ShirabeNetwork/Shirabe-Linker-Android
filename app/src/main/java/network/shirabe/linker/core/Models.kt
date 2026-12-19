@@ -143,6 +143,10 @@ data class CompanionQRPayload(
             val scheme = uri.scheme?.lowercase() ?: return null
 
             if (scheme == "shirabe-linker" || scheme == "shirabe-companion") {
+                val normalizedPath = uri.path?.trimEnd('/')?.lowercase().orEmpty()
+                if (normalizedPath == "/pair") {
+                    return parseDedicatedPairingLink(uri)
+                }
                 return parseCompanionBootstrap(uri)
             }
 
@@ -155,30 +159,22 @@ data class CompanionQRPayload(
 
                 val fragment = uri.rawFragment
                 if (!fragment.isNullOrEmpty()) {
-                    val items = parseQueryString(fragment)
-                    val scope = items["scope"]
-                    val cid = items["cid"]
-                    val wid = items["wid"]
-                    val code = items["code"]
-                    val fp = items["fp"]
-                    if (items["v"] == "1" &&
-                        scope in setOf("local", "remote-t2", "remote-t3") &&
-                        cid?.length == 32 &&
-                        wid?.length == 32 &&
-                        code?.length == 22 &&
-                        fp?.length == 64 &&
-                        scope != null
-                    ) {
-                        val nonZeroFp = if (fp.all { it == '0' }) null else fp.lowercase()
+                    val parsedFragment = runCatching {
+                        ParsedKirikaPairingFragment.parse(trimmed)
+                    }.getOrNull()
+                    if (parsedFragment != null) {
+                        val nonZeroFp = parsedFragment.targetCertFpHex
+                            .takeUnless { fp -> fp.all { it == '0' } }
                         return CompanionQRPayload(
                             sourceKind = SourceKind.ShirabePairingLink(
                                 fullPairingUrl = trimmed,
-                                scope = scope,
+                                scope = parsedFragment.scope.wireValue,
                             ),
                             hostAddress = host,
                             webUiPort = port,
                             webUiUsesHttps = isHttps,
                             gatewayCertFingerprint = nonZeroFp,
+                            suggestedSsid = parsedFragment.suggestedSsid,
                             suggestedName = host,
                         )
                     }
@@ -194,6 +190,38 @@ data class CompanionQRPayload(
             }
 
             return null
+        }
+
+        private fun parseDedicatedPairingLink(uri: URI): CompanionQRPayload? {
+            val host = uri.host?.trim()?.removePrefix("[")?.removeSuffix("]")
+            if (host.isNullOrEmpty()) return null
+            if (uri.port != -1 && uri.port !in 1..65535) return null
+            val port = if (uri.port != -1) uri.port else 443
+            val rawFragment = uri.rawFragment
+            if (rawFragment.isNullOrEmpty()) return null
+
+            val formattedHost = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
+            val canonicalHttpsUrl = "https://$formattedHost:$port/pair#$rawFragment"
+
+            val parsedFragment = runCatching {
+                ParsedKirikaPairingFragment.parse(canonicalHttpsUrl)
+            }.getOrNull() ?: return null
+
+            val nonZeroFp = parsedFragment.targetCertFpHex
+                .takeUnless { fp -> fp.all { it == '0' } }
+
+            return CompanionQRPayload(
+                sourceKind = SourceKind.ShirabePairingLink(
+                    fullPairingUrl = canonicalHttpsUrl,
+                    scope = parsedFragment.scope.wireValue,
+                ),
+                hostAddress = host,
+                webUiPort = port,
+                webUiUsesHttps = true,
+                gatewayCertFingerprint = nonZeroFp,
+                suggestedSsid = parsedFragment.suggestedSsid,
+                suggestedName = host,
+            )
         }
 
         private fun parseCompanionBootstrap(uri: URI): CompanionQRPayload? {
@@ -221,7 +249,7 @@ data class CompanionQRPayload(
                 webUiUsesHttps = usesHttps,
                 httpProxyPort = proxyPort,
                 gatewayCertFingerprint = fp,
-                suggestedSsid = params["ssid"]?.trim()?.takeIf { it.isNotEmpty() },
+                suggestedSsid = ParsedKirikaPairingFragment.sanitizeSuggestedSsid(params["ssid"]),
                 suggestedName = params["name"]?.trim()?.takeIf { it.isNotEmpty() } ?: host,
                 bearerToken = params["token"]?.takeIf { it.isNotEmpty() },
             )

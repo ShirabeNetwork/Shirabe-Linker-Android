@@ -38,6 +38,30 @@ class ThemeIconLocalizationTest {
                 }
             }
         }
+
+        // Verify all pairing & intermediate Wi-Fi SSID picker keys have full 6-locale parity
+        val wifiPickerKeys = listOf(
+            L10nKey.PAIR_CONNECTING,
+            L10nKey.PICK_WIFI_TITLE,
+            L10nKey.PICK_WIFI_SUBTITLE,
+            L10nKey.PICK_WIFI_CONNECTED_BADGE,
+            L10nKey.PICK_WIFI_SHIZUKU_BADGE,
+            L10nKey.PICK_WIFI_SCAN_BUTTON,
+            L10nKey.PICK_WIFI_REFRESH_BUTTON,
+            L10nKey.PICK_WIFI_SCANNING,
+            L10nKey.PICK_WIFI_LOCATION_HINT,
+            L10nKey.PICK_WIFI_EMPTY_HINT,
+            L10nKey.PICK_WIFI_MANUAL_LABEL,
+            L10nKey.PICK_WIFI_SKIP,
+            L10nKey.PICK_WIFI_SAVED_TOAST,
+        )
+        for (key in wifiPickerKeys) {
+            val table = L10n.translations[key]!!
+            assertEquals("Expected all 6 locales for $key", 6, table.size)
+            for (locale in CompanionLocale.entries) {
+                assertTrue("Missing $locale for $key", table[locale]?.isNotBlank() == true)
+            }
+        }
     }
 
     @Test

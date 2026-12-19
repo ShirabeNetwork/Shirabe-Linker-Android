@@ -70,6 +70,7 @@ import network.shirabe.linker.ui.HostEditorDialog
 import network.shirabe.linker.ui.HostsScreen
 import network.shirabe.linker.ui.QrScannerDialog
 import network.shirabe.linker.ui.SettingsScreen
+import network.shirabe.linker.ui.WifiSsidPickerDialog
 import network.shirabe.linker.ui.toColor
 
 class MainActivity : ComponentActivity() {
@@ -82,7 +83,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             ShirabeLinkerRoot(
@@ -108,6 +111,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
@@ -124,7 +128,7 @@ class MainActivity : ComponentActivity() {
         if (data.startsWith("shirabe-linker://", ignoreCase = true) ||
             data.startsWith("shirabe-companion://", ignoreCase = true)
         ) {
-            coordinator.importQrString(data)
+            coordinator.handleIncomingDeepLink(data)
         }
     }
 
@@ -215,7 +219,6 @@ private fun ShirabeLinkerRoot(
     val uiScope = rememberCoroutineScope()
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var showQrDialog by remember { mutableStateOf(false) }
     var editingHost by remember { mutableStateOf<Pair<Boolean, GatewayHostProfile?>>(false to null) }
     var showCaDialog by remember { mutableStateOf(false) }
     var caDownloading by remember { mutableStateOf(false) }
@@ -249,7 +252,7 @@ private fun ShirabeLinkerRoot(
                         )
                     },
                     actions = {
-                        IconButton(onClick = { showQrDialog = true }) {
+                        IconButton(onClick = { coordinator.openQrDialog() }) {
                             Icon(
                                 imageVector = Icons.Rounded.QrCodeScanner,
                                 contentDescription = state.t(L10nKey.SCAN_QR),
@@ -316,7 +319,7 @@ private fun ShirabeLinkerRoot(
                         onSyncDeviceNow = {
                             uiScope.launch { coordinator.syncCompanionRegistration(silent = false) }
                         },
-                        onOpenQrScanner = { showQrDialog = true },
+                        onOpenQrScanner = { coordinator.openQrDialog() },
                         onOpenHostEditor = { host -> editingHost = true to host },
                         onOpenWebUi = onOpenWebUi,
                         onOpenCaGuide = {
@@ -342,7 +345,7 @@ private fun ShirabeLinkerRoot(
                         onEditHost = { editingHost = true to it },
                         onDeleteHost = { coordinator.deleteHost(it) },
                         onAddHost = { editingHost = true to null },
-                        onOpenQrScanner = { showQrDialog = true },
+                        onOpenQrScanner = { coordinator.openQrDialog() },
                     )
                     else -> SettingsScreen(
                         state = state,
@@ -381,7 +384,7 @@ private fun ShirabeLinkerRoot(
         }
     }
 
-    if (showQrDialog) {
+    if (state.showQrPairingDialog) {
         QrScannerDialog(
             state = state,
             onSubmitQr = { raw ->
@@ -389,12 +392,27 @@ private fun ShirabeLinkerRoot(
             },
             onStartNativePairing = { raw ->
                 coordinator.startNativePairing(raw) {
-                    uiScope.launch { showQrDialog = false }
+                    coordinator.closeQrDialog()
                 }
             },
             onCancelPairing = { coordinator.cancelPendingPairing() },
             onCopyText = onCopyToClipboard,
-            onDismiss = { showQrDialog = false },
+            onDismiss = { coordinator.closeQrDialog() },
+        )
+    }
+
+    val ssidPickerHost = state.pendingSsidPickerHost
+    if (ssidPickerHost != null) {
+        WifiSsidPickerDialog(
+            state = state,
+            host = ssidPickerHost,
+            onRefreshWifi = { triggerScan ->
+                uiScope.launch { coordinator.discoverWifiNetworks(triggerActiveScan = triggerScan) }
+            },
+            onSaveSsids = { picked ->
+                coordinator.savePickedSsidsForHost(ssidPickerHost.id, picked)
+            },
+            onSkip = { coordinator.dismissSsidPicker() },
         )
     }
 

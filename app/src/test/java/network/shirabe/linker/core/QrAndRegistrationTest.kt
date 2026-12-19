@@ -29,6 +29,131 @@ class QrAndRegistrationTest {
         assertTrue(parsed.sourceKind is CompanionQRPayload.SourceKind.ShirabePairingLink)
         val kind = parsed.sourceKind as CompanionQRPayload.SourceKind.ShirabePairingLink
         assertEquals("remote-t2", kind.scope)
+        assertNull(parsed.suggestedSsid)
+    }
+
+    @Test
+    fun parsesShirabeLinkerPairSchemeIpv4WithAndWithoutSsid() {
+        val cid = "a".repeat(32)
+        val wid = "b".repeat(32)
+        val code = "A".repeat(22)
+        val fp = "f".repeat(64)
+
+        val noSsidUrl =
+            "shirabe-linker://192.168.1.112:19443/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t2&fp=$fp"
+        val parsedNoSsid = CompanionQRPayload.parse(noSsidUrl)
+        assertNotNull(parsedNoSsid)
+        assertEquals("192.168.1.112", parsedNoSsid!!.hostAddress)
+        assertEquals(19443, parsedNoSsid.webUiPort)
+        assertTrue(parsedNoSsid.webUiUsesHttps)
+        assertEquals(fp, parsedNoSsid.gatewayCertFingerprint)
+        assertNull(parsedNoSsid.suggestedSsid)
+        val kindNoSsid = parsedNoSsid.sourceKind as CompanionQRPayload.SourceKind.ShirabePairingLink
+        assertEquals("remote-t2", kindNoSsid.scope)
+        assertEquals(
+            "https://192.168.1.112:19443/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t2&fp=$fp",
+            kindNoSsid.fullPairingUrl,
+        )
+        assertEquals(
+            "https://192.168.1.112:19443",
+            ParsedKirikaPairingFragment.parse(kindNoSsid.fullPairingUrl).hostOrigin,
+        )
+        assertEquals(
+            "https://192.168.1.112:19443",
+            ParsedKirikaPairingFragment.parse(noSsidUrl).hostOrigin,
+        )
+
+        // Percent-encoded spaces in SSID
+        val spacedUrl = "$noSsidUrl&ssid=My%20Home%20WiFi%205G"
+        val parsedSpaced = CompanionQRPayload.parse(spacedUrl)
+        assertNotNull(parsedSpaced)
+        assertEquals("My Home WiFi 5G", parsedSpaced!!.suggestedSsid)
+        val kindSpaced = parsedSpaced.sourceKind as CompanionQRPayload.SourceKind.ShirabePairingLink
+        val cryptoFragment = ParsedKirikaPairingFragment.parse(kindSpaced.fullPairingUrl)
+        assertEquals("https://192.168.1.112:19443", cryptoFragment.hostOrigin)
+        assertEquals("My Home WiFi 5G", cryptoFragment.suggestedSsid)
+
+        // Percent-encoded CJK SSID + trailing slash + uppercase /PAIR/ + legacy shirabe-companion scheme
+        val cjkUrl =
+            "shirabe-companion://192.168.1.112:19443/PAIR/#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t2&fp=$fp&ssid=%E5%AE%B6%E5%BA%AD%20WiFi%2B5G"
+        val parsedCjk = CompanionQRPayload.parse(cjkUrl)
+        assertNotNull(parsedCjk)
+        assertEquals("家庭 WiFi+5G", parsedCjk!!.suggestedSsid)
+        val kindCjk = parsedCjk.sourceKind as CompanionQRPayload.SourceKind.ShirabePairingLink
+        assertTrue(kindCjk.fullPairingUrl.startsWith("https://192.168.1.112:19443/pair#"))
+        assertEquals("家庭 WiFi+5G", ParsedKirikaPairingFragment.parse(cjkUrl).suggestedSsid)
+
+        // Control chars, whitespace-only, or >64 char SSIDs are safely ignored while keeping pairing valid
+        val ctrlSsid = CompanionQRPayload.parse("$noSsidUrl&ssid=Bad%0ANet")
+        assertNotNull(ctrlSsid)
+        assertNull(ctrlSsid!!.suggestedSsid)
+
+        val tooLongSsid = CompanionQRPayload.parse("$noSsidUrl&ssid=${"x".repeat(65)}")
+        assertNotNull(tooLongSsid)
+        assertNull(tooLongSsid!!.suggestedSsid)
+
+        val blankSsid = CompanionQRPayload.parse("$noSsidUrl&ssid=%20%20")
+        assertNotNull(blankSsid)
+        assertNull(blankSsid!!.suggestedSsid)
+
+        // remote-t3 with all-zero fp produces null gatewayCertFingerprint
+        val zeroFp = "0".repeat(64)
+        val t3Url =
+            "shirabe-linker://192.168.1.112:19443/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t3&fp=$zeroFp"
+        val parsedT3 = CompanionQRPayload.parse(t3Url)
+        assertNotNull(parsedT3)
+        assertNull(parsedT3!!.gatewayCertFingerprint)
+        assertEquals("remote-t3", (parsedT3.sourceKind as CompanionQRPayload.SourceKind.ShirabePairingLink).scope)
+    }
+
+    @Test
+    fun parsesShirabeLinkerPairSchemeIpv6PreservingBrackets() {
+        val cid = "a".repeat(32)
+        val wid = "b".repeat(32)
+        val code = "A".repeat(22)
+        val fp = "e".repeat(64)
+        val raw =
+            "shirabe-linker://[fd00::1]:19443/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t2&fp=$fp&ssid=Lab%20IPv6"
+
+        val parsed = CompanionQRPayload.parse(raw)
+        assertNotNull(parsed)
+        assertEquals("fd00::1", parsed!!.hostAddress)
+        assertEquals(19443, parsed.webUiPort)
+        assertTrue(parsed.webUiUsesHttps)
+        assertEquals(fp, parsed.gatewayCertFingerprint)
+        assertEquals("Lab IPv6", parsed.suggestedSsid)
+        val kind = parsed.sourceKind as CompanionQRPayload.SourceKind.ShirabePairingLink
+        assertTrue(kind.fullPairingUrl.startsWith("https://[fd00::1]:19443/pair#"))
+
+        val cryptoFromCanonical = ParsedKirikaPairingFragment.parse(kind.fullPairingUrl)
+        assertEquals("https://[fd00::1]:19443", cryptoFromCanonical.hostOrigin)
+        assertEquals("Lab IPv6", cryptoFromCanonical.suggestedSsid)
+
+        val cryptoFromRaw = ParsedKirikaPairingFragment.parse(raw)
+        assertEquals("https://[fd00::1]:19443", cryptoFromRaw.hostOrigin)
+        assertEquals("Lab IPv6", cryptoFromRaw.suggestedSsid)
+    }
+
+    @Test
+    fun parsesLegacyHttpsPairingLinkWithOptionalSsidAndRejectsMalformedPairUris() {
+        val cid = "a".repeat(32)
+        val wid = "b".repeat(32)
+        val code = "A".repeat(22)
+        val fp = "f".repeat(64)
+        val raw =
+            "https://192.168.1.50:9443/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t2&fp=$fp&ssid=%E4%B8%BB%E5%8D%A7%205G"
+
+        val parsed = CompanionQRPayload.parse(raw)
+        assertNotNull(parsed)
+        assertTrue(parsed!!.sourceKind is CompanionQRPayload.SourceKind.ShirabePairingLink)
+        assertEquals("主卧 5G", parsed.suggestedSsid)
+        assertEquals("主卧 5G", ParsedKirikaPairingFragment.parse(raw).suggestedSsid)
+
+        // Malformed shirabe-linker /pair URLs must return null
+        assertNull(CompanionQRPayload.parse("shirabe-linker://192.168.1.112:19443/pair#v=1&cid=short"))
+        assertNull(CompanionQRPayload.parse("shirabe-linker://192.168.1.112:0/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t2&fp=$fp"))
+        assertNull(CompanionQRPayload.parse("shirabe-linker://192.168.1.112:70000/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t2&fp=$fp"))
+        assertNull(CompanionQRPayload.parse("shirabe-linker://192.168.1.112:19443/pair#v=1&cid=$cid&wid=$wid&code=$code&scope=remote-t3&fp=$fp"))
     }
 
     @Test

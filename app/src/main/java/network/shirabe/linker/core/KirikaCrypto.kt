@@ -60,6 +60,7 @@ data class ParsedKirikaPairingFragment(
     val scope: KirikaPairingScope,
     val targetCertFp: ByteArray,       // 32 bytes
     val targetCertFpHex: String,       // 64 lower hex
+    val suggestedSsid: String? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -72,7 +73,8 @@ data class ParsedKirikaPairingFragment(
             pairingCode.contentEquals(other.pairingCode) &&
             scope == other.scope &&
             targetCertFp.contentEquals(other.targetCertFp) &&
-            targetCertFpHex == other.targetCertFpHex
+            targetCertFpHex == other.targetCertFpHex &&
+            suggestedSsid == other.suggestedSsid
     }
 
     override fun hashCode(): Int {
@@ -82,6 +84,7 @@ data class ParsedKirikaPairingFragment(
         result = 31 * result + pairingCode.contentHashCode()
         result = 31 * result + scope.hashCode()
         result = 31 * result + targetCertFp.contentHashCode()
+        result = 31 * result + (suggestedSsid?.hashCode() ?: 0)
         return result
     }
 
@@ -95,18 +98,24 @@ data class ParsedKirikaPairingFragment(
                 throw KirikaCryptoException.InvalidPairingFragment()
             }
             val scheme = uri.scheme?.lowercase()
-            if (scheme != "https" && scheme != "http") {
-                throw KirikaCryptoException.InvalidPairingFragment()
+            val normalizedPath = uri.path?.trimEnd('/')?.lowercase().orEmpty()
+            val originScheme = when {
+                scheme == "https" || scheme == "http" -> scheme
+                (scheme == "shirabe-linker" || scheme == "shirabe-companion") && normalizedPath == "/pair" -> "https"
+                else -> throw KirikaCryptoException.InvalidPairingFragment()
             }
             val host = uri.host
             val rawFragment = uri.rawFragment
             if (host.isNullOrEmpty() || rawFragment.isNullOrEmpty()) {
                 throw KirikaCryptoException.InvalidPairingFragment()
             }
+            if (uri.port != -1 && uri.port !in 1..65535) {
+                throw KirikaCryptoException.InvalidPairingFragment()
+            }
 
             val portPart = if (uri.port != -1) ":${uri.port}" else ""
             val formattedHost = if (host.contains(":") && !host.startsWith("[")) "[$host]" else host
-            val origin = "$scheme://$formattedHost$portPart"
+            val origin = "$originScheme://$formattedHost$portPart"
 
             val params = LinkedHashMap<String, String>()
             for (part in rawFragment.split('&')) {
@@ -129,6 +138,7 @@ data class ParsedKirikaPairingFragment(
             val codeStr = params["code"]
             val scopeStr = params["scope"]
             val fpHex = params["fp"]?.lowercase()
+            val suggestedSsid = sanitizeSuggestedSsid(params["ssid"])
 
             val scope = scopeStr?.let { KirikaPairingScope.fromWireValue(it) }
             if (cidHex == null || cidHex.length != 32 ||
@@ -168,7 +178,15 @@ data class ParsedKirikaPairingFragment(
                 scope = scope,
                 targetCertFp = fpBytes,
                 targetCertFpHex = fpHex,
+                suggestedSsid = suggestedSsid,
             )
+        }
+
+        internal fun sanitizeSuggestedSsid(raw: String?): String? {
+            val clean = raw?.trim() ?: return null
+            if (clean.isEmpty() || clean.length > 64) return null
+            if (clean.any { Character.isISOControl(it) }) return null
+            return clean
         }
 
         internal fun percentDecode(input: String): String {

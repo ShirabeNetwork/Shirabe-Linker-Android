@@ -15,6 +15,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import network.shirabe.linker.BuildConfig
 import network.shirabe.linker.core.ProxyBackendPreference
 import network.shirabe.linker.core.ProxySpec
+import network.shirabe.linker.core.WifiDiscoveryResult
+import network.shirabe.linker.core.WifiDiscoverySource
+import network.shirabe.linker.core.WifiShellOutputParser
 import rikka.shizuku.Shizuku
 
 enum class ActivePrivilegeBackend {
@@ -66,6 +69,8 @@ interface SystemProxyController {
     ): ProxyOperationResult
 
     suspend fun grantWriteSecureSettingsViaShizuku(): ProxyOperationResult
+    suspend fun discoverWifiViaShizuku(): WifiDiscoveryResult?
+    suspend fun readCurrentWifiSsidViaShizuku(): String?
     fun requestShizukuPermission(requestCode: Int = SHIZUKU_PERMISSION_REQUEST_CODE): Boolean
 
     companion object {
@@ -162,6 +167,56 @@ class AndroidSystemProxyController(
                 readBackValue = readGlobalHttpProxy(),
                 errorMessage = if (ok) null else "Shizuku self-grant failed: $res",
             )
+        }
+
+    override suspend fun discoverWifiViaShizuku(): WifiDiscoveryResult? =
+        withContext(Dispatchers.IO) {
+            if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false) || !checkShizukuPermission()) {
+                return@withContext null
+            }
+            var statusRaw = ""
+            var scanRaw = ""
+            val bindRes = withShizukuUserService { svc ->
+                statusRaw = svc.readWifiStatus().orEmpty()
+                scanRaw = svc.listWifiScanResults().orEmpty()
+                "OK"
+            }
+            if (bindRes != "OK") {
+                return@withContext null
+            }
+            val statusOk = statusRaw.startsWith("OK\n")
+            val scanOk = scanRaw.startsWith("OK\n")
+            if (!statusOk && !scanOk) {
+                return@withContext null
+            }
+            val statusBody = if (statusOk) statusRaw.removePrefix("OK\n") else ""
+            val scanBody = if (scanOk) scanRaw.removePrefix("OK\n") else ""
+            val connectedSsid = WifiShellOutputParser.parseWifiStatusSsid(statusBody)
+            val connectedRssi = WifiShellOutputParser.parseWifiStatusRssi(statusBody)
+            val scanned = WifiShellOutputParser.parseWifiScanResults(scanBody)
+            val merged = WifiShellOutputParser.mergeDiscoveredNetworks(
+                connectedSsid = connectedSsid,
+                connectedRssi = connectedRssi,
+                scanned = scanned,
+            )
+            WifiDiscoveryResult(
+                networks = merged,
+                connectedSsid = connectedSsid,
+                source = WifiDiscoverySource.SHIZUKU,
+                needsLocationPermission = false,
+            )
+        }
+
+    override suspend fun readCurrentWifiSsidViaShizuku(): String? =
+        withContext(Dispatchers.IO) {
+            if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false) || !checkShizukuPermission()) {
+                return@withContext null
+            }
+            val res = withShizukuUserService { svc ->
+                svc.readWifiStatus().orEmpty()
+            }
+            if (!res.startsWith("OK\n")) return@withContext null
+            WifiShellOutputParser.parseWifiStatusSsid(res.removePrefix("OK\n"))
         }
 
     override fun requestShizukuPermission(requestCode: Int): Boolean {

@@ -37,6 +37,7 @@ import network.shirabe.linker.core.SelfHealStateMachine
 import network.shirabe.linker.core.SelfRegisterCompanionDeviceRequestDto
 import network.shirabe.linker.core.ShirabePalette
 import network.shirabe.linker.core.ShirabeThemeScheme
+import network.shirabe.linker.core.WifiDiscoveryResult
 import network.shirabe.linker.data.AppPreferencesStore
 import network.shirabe.linker.data.PersistedAppConfig
 import network.shirabe.linker.data.SecureVault
@@ -75,7 +76,12 @@ data class GatewayUiState(
     val lastProbe: HealthProbeSnapshot? = null,
     val isBusy: Boolean = false,
     val isSyncingDevice: Boolean = false,
+    val isStartingPairing: Boolean = false,
     val pendingPairingSas: String? = null,
+    val showQrPairingDialog: Boolean = false,
+    val pendingSsidPickerHostId: String? = null,
+    val isScanningWifi: Boolean = false,
+    val wifiDiscovery: WifiDiscoveryResult = WifiDiscoveryResult(),
     val lastError: String? = null,
     val toastMessage: String? = null,
 ) {
@@ -83,6 +89,9 @@ data class GatewayUiState(
 
     val activeHost: GatewayHostProfile?
         get() = hosts.firstOrNull { it.id == activeHostId } ?: hosts.firstOrNull()
+
+    val pendingSsidPickerHost: GatewayHostProfile?
+        get() = pendingSsidPickerHostId?.let { id -> hosts.firstOrNull { it.id == id } }
 
     val isOnTargetNetwork: Boolean
         get() {
@@ -315,10 +324,19 @@ class GatewayCoordinator(
         reconcileMutex.withLock {
             val wifi = healthProber.inspectWifiEnvironment()
             val priv = proxyController.inspectStatus(_state.value.backendPreference)
+            val resolvedSsid = if (wifi.isOnWifi &&
+                wifi.ssid == null &&
+                priv.shizukuBinderAlive &&
+                priv.shizukuPermissionGranted
+            ) {
+                proxyController.readCurrentWifiSsidViaShizuku()
+            } else {
+                wifi.ssid
+            }
             _state.update {
                 it.copy(
                     isOnWifi = wifi.isOnWifi,
-                    currentSsid = wifi.ssid,
+                    currentSsid = resolvedSsid,
                     localIpv4 = wifi.localIpv4,
                     privilegeStatus = priv,
                 )
@@ -333,7 +351,7 @@ class GatewayCoordinator(
                 return@withLock
             }
 
-            val onTargetWifi = wifi.isOnWifi && host.matchesWifiSsid(wifi.ssid)
+            val onTargetWifi = wifi.isOnWifi && host.matchesWifiSsid(resolvedSsid)
             if (!onTargetWifi) {
                 val departAction = selfHeal.recordNetworkDeparted(proxyCurrentlyApplied = priv.isGlobalProxyActive)
                 if (departAction == SelfHealStateMachine.Action.PAUSE_PROXY && priv.isReady) {
@@ -472,6 +490,36 @@ class GatewayCoordinator(
         requestTileUpdate()
     }
 
+    fun openQrDialog() {
+        _state.update { it.copy(showQrPairingDialog = true) }
+    }
+
+    fun closeQrDialog() {
+        _state.update { it.copy(showQrPairingDialog = false) }
+    }
+
+    fun handleIncomingDeepLink(raw: String) {
+        val parsed = CompanionQRPayload.parse(raw)
+        if (parsed == null) {
+            _state.update { it.copy(lastError = it.t(L10nKey.QR_INVALID_ERROR)) }
+            return
+        }
+        when (parsed.sourceKind) {
+            is CompanionQRPayload.SourceKind.ShirabePairingLink -> {
+                _state.update { it.copy(showQrPairingDialog = true, lastError = null) }
+                startNativePairing(raw) {
+                    _state.update { it.copy(showQrPairingDialog = false) }
+                }
+            }
+            CompanionQRPayload.SourceKind.CompanionBootstrap,
+            CompanionQRPayload.SourceKind.PlainGatewayUrl -> {
+                importQrString(raw).onFailure { err ->
+                    _state.update { it.copy(lastError = err.message) }
+                }
+            }
+        }
+    }
+
     fun importQrString(raw: String): Result<GatewayHostProfile> {
         val parsed = CompanionQRPayload.parse(raw)
             ?: return Result.failure(IllegalArgumentException(_state.value.t(L10nKey.QR_INVALID_ERROR)))
@@ -499,10 +547,66 @@ class GatewayCoordinator(
             targetSsids = ssids,
         )
         upsertHost(updated, bearerToken = parsed.bearerToken, probeAfter = true)
-        _state.update { it.copy(activeHostId = updated.id) }
+        _state.update { current ->
+            current.copy(
+                activeHostId = updated.id,
+                pendingSsidPickerHostId = if (updated.normalizedSsids.isEmpty()) updated.id else current.pendingSsidPickerHostId,
+            )
+        }
         persistCurrentState()
         showToast(_state.value.t(L10nKey.QR_IMPORTED_TOAST))
+        if (updated.normalizedSsids.isEmpty()) {
+            scope.launch { discoverWifiNetworks(triggerActiveScan = false) }
+        }
         return Result.success(updated)
+    }
+
+    // MARK: - Wi-Fi SSID Discovery & Intermediate Picker
+
+    suspend fun discoverWifiNetworks(triggerActiveScan: Boolean = false) {
+        _state.update { it.copy(isScanningWifi = true) }
+        try {
+            val shizukuResult = proxyController.discoverWifiViaShizuku()
+            val result = shizukuResult ?: healthProber.discoverWifiViaWifiManager(
+                triggerActiveScan = triggerActiveScan,
+            )
+            _state.update { current ->
+                current.copy(
+                    wifiDiscovery = result,
+                    currentSsid = result.connectedSsid ?: current.currentSsid,
+                )
+            }
+        } finally {
+            _state.update { it.copy(isScanningWifi = false) }
+        }
+    }
+
+    fun savePickedSsidsForHost(hostId: String, selectedSsids: List<String>) {
+        val cleanSsids = LinkedHashSet<String>().apply {
+            for (raw in selectedSsids) {
+                val trimmed = raw.trim()
+                if (trimmed.isNotEmpty()) add(trimmed)
+            }
+        }.toList()
+
+        _state.update { current ->
+            val updatedHosts = current.hosts.map { host ->
+                if (host.id == hostId) host.copy(targetSsids = cleanSsids) else host
+            }
+            current.copy(
+                hosts = updatedHosts,
+                pendingSsidPickerHostId = null,
+            )
+        }
+        persistCurrentState()
+        if (cleanSsids.isNotEmpty()) {
+            showToast(_state.value.t(L10nKey.PICK_WIFI_SAVED_TOAST))
+        }
+        scope.launch { refreshEnvironmentAndProbe() }
+    }
+
+    fun dismissSsidPicker() {
+        _state.update { it.copy(pendingSsidPickerHostId = null) }
     }
 
     // MARK: - Native 3-Step Kirika Pairing & Auto-Registration
@@ -510,12 +614,12 @@ class GatewayCoordinator(
     fun cancelPendingPairing() {
         pairingJob?.cancel()
         pairingJob = null
-        _state.update { it.copy(pendingPairingSas = null) }
+        _state.update { it.copy(isStartingPairing = false, pendingPairingSas = null) }
     }
 
     fun startNativePairing(rawUrl: String, onCompleted: () -> Unit) {
         cancelPendingPairing()
-        _state.update { it.copy(lastError = null) }
+        _state.update { it.copy(isStartingPairing = true, lastError = null) }
 
         pairingJob = scope.launch {
             try {
@@ -525,7 +629,12 @@ class GatewayCoordinator(
                     fragment = fragment,
                     displayName = "$deviceLabel (Shirabe Linker Android)",
                 )
-                _state.update { it.copy(pendingPairingSas = pending.sas6Digit) }
+                _state.update {
+                    it.copy(
+                        isStartingPairing = false,
+                        pendingPairingSas = pending.sas6Digit,
+                    )
+                }
 
                 // Poll up to 120 seconds (2s interval) for Mac approval.
                 for (attempt in 0 until 60) {
@@ -535,6 +644,7 @@ class GatewayCoordinator(
                         PairingPollStatus.Rejected -> {
                             _state.update {
                                 it.copy(
+                                    isStartingPairing = false,
                                     pendingPairingSas = null,
                                     lastError = it.t(L10nKey.PAIR_REJECTED_ERROR),
                                 )
@@ -542,7 +652,7 @@ class GatewayCoordinator(
                             return@launch
                         }
                         is PairingPollStatus.Approved -> {
-                            _state.update { it.copy(pendingPairingSas = null) }
+                            _state.update { it.copy(isStartingPairing = false, pendingPairingSas = null) }
                             val privKeyId = "pair-priv-${poll.clientId}"
                             vault.writeBytes(privKeyId, pending.privateKeyRaw32)
 
@@ -569,11 +679,18 @@ class GatewayCoordinator(
                             )
                             val nonZeroFp = fragment.targetCertFpHex.takeUnless { fp -> fp.all { it == '0' } }
 
+                            val ssids = base.targetSsids.toMutableList()
+                            val suggested = fragment.suggestedSsid
+                            if (!suggested.isNullOrBlank() && !ssids.contains(suggested)) {
+                                ssids.add(suggested)
+                            }
+
                             val updated = base.copy(
                                 hostAddress = hostAddr,
                                 webUiPort = webPort,
                                 webUiUsesHttps = isHttps,
                                 gatewayCertFingerprint = nonZeroFp ?: base.gatewayCertFingerprint,
+                                targetSsids = ssids,
                                 pairedIdentity = identity,
                             )
                             upsertHost(updated, probeAfter = false)
@@ -583,22 +700,29 @@ class GatewayCoordinator(
                             syncCompanionRegistration(silent = true)
                             refreshEnvironmentAndProbe()
                             onCompleted()
+                            val latestHost = _state.value.hosts.firstOrNull { it.id == updated.id } ?: updated
+                            if (latestHost.normalizedSsids.isEmpty()) {
+                                _state.update { it.copy(pendingSsidPickerHostId = latestHost.id) }
+                                discoverWifiNetworks(triggerActiveScan = false)
+                            }
                             return@launch
                         }
                     }
                 }
                 _state.update {
                     it.copy(
+                        isStartingPairing = false,
                         pendingPairingSas = null,
                         lastError = "Pairing approval timed out after 120 seconds.",
                     )
                 }
             } catch (ce: CancellationException) {
-                _state.update { it.copy(pendingPairingSas = null) }
+                _state.update { it.copy(isStartingPairing = false, pendingPairingSas = null) }
                 throw ce
             } catch (e: Exception) {
                 _state.update {
                     it.copy(
+                        isStartingPairing = false,
                         pendingPairingSas = null,
                         lastError = e.message ?: e.javaClass.simpleName,
                     )
@@ -653,10 +777,11 @@ class GatewayCoordinator(
 
             val snap = resp.toSnapshot()
             val boot = resp.relayBootstrap
-            val updatedHost = host.copy(
+            val latestHost = _state.value.hosts.firstOrNull { it.id == host.id } ?: host
+            val updatedHost = latestHost.copy(
                 lastRegistration = snap,
-                httpProxyPort = boot?.validHttpProxyPort ?: host.httpProxyPort,
-                excludedDomains = boot?.excludedDomains?.takeIf { it.isNotEmpty() } ?: host.excludedDomains,
+                httpProxyPort = boot?.validHttpProxyPort ?: latestHost.httpProxyPort,
+                excludedDomains = boot?.excludedDomains?.takeIf { it.isNotEmpty() } ?: latestHost.excludedDomains,
             )
             upsertHost(updatedHost, bearerToken = boot?.relayBearerToken, probeAfter = false)
             if (!silent) {

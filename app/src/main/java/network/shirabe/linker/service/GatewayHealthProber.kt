@@ -1,14 +1,22 @@
 package network.shirabe.linker.service
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import network.shirabe.linker.core.DiscoveredWifiNetwork
 import network.shirabe.linker.core.HealthProbeSnapshot
+import network.shirabe.linker.core.WifiDiscoveryResult
+import network.shirabe.linker.core.WifiDiscoverySource
+import network.shirabe.linker.core.WifiShellOutputParser
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -80,6 +88,97 @@ class GatewayHealthProber(context: Context) {
         )
     }
 
+    /**
+     * Standard Android `WifiManager` / `ConnectivityManager` Wi-Fi discovery fallback (Path B).
+     * Never prompts for permissions directly — reports [WifiDiscoveryResult.needsLocationPermission]
+     * when `ACCESS_FINE_LOCATION` has not yet been granted so UI can request it on-demand on user tap.
+     */
+    @Suppress("DEPRECATION")
+    suspend fun discoverWifiViaWifiManager(
+        triggerActiveScan: Boolean = false,
+    ): WifiDiscoveryResult = withContext(Dispatchers.IO) {
+        val hasFineLocation = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val isOnWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        val connectedSsid = if (isOnWifi) readCurrentSsid(caps) else null
+        val connectedRssi = if (isOnWifi) readCurrentRssi(caps) else null
+
+        if (!hasFineLocation) {
+            return@withContext WifiDiscoveryResult(
+                networks = WifiShellOutputParser.mergeDiscoveredNetworks(
+                    connectedSsid = connectedSsid,
+                    connectedRssi = connectedRssi,
+                    scanned = emptyList(),
+                ),
+                connectedSsid = connectedSsid,
+                source = WifiDiscoverySource.WIFI_MANAGER,
+                needsLocationPermission = true,
+            )
+        }
+
+        val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return@withContext WifiDiscoveryResult(
+                networks = WifiShellOutputParser.mergeDiscoveredNetworks(
+                    connectedSsid = connectedSsid,
+                    connectedRssi = connectedRssi,
+                    scanned = emptyList(),
+                ),
+                connectedSsid = connectedSsid,
+                source = WifiDiscoverySource.WIFI_MANAGER,
+                needsLocationPermission = false,
+            )
+
+        if (triggerActiveScan) {
+            val started = runCatching { wm.startScan() }.getOrDefault(false)
+            if (started) {
+                delay(800L)
+            }
+        }
+
+        val scanEntries = runCatching {
+            if (ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                emptyList()
+            } else {
+                wm.scanResults.orEmpty()
+            }
+        }.getOrDefault(emptyList())
+
+        val scanned = scanEntries.mapNotNull { sr ->
+            val rawSsid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                sr.wifiSsid?.bytes?.takeIf { it.isNotEmpty() }?.toString(Charsets.UTF_8)
+            } else {
+                sr.SSID
+            }
+            val clean = WifiShellOutputParser.sanitizeScannedSsid(rawSsid) ?: return@mapNotNull null
+            DiscoveredWifiNetwork(
+                ssid = clean,
+                rssiDbm = sr.level.takeIf { it in -127..0 },
+                isConnected = false,
+            )
+        }
+
+        val merged = WifiShellOutputParser.mergeDiscoveredNetworks(
+            connectedSsid = connectedSsid,
+            connectedRssi = connectedRssi,
+            scanned = scanned,
+        )
+        WifiDiscoveryResult(
+            networks = merged,
+            connectedSsid = connectedSsid,
+            source = WifiDiscoverySource.WIFI_MANAGER,
+            needsLocationPermission = false,
+        )
+    }
+
     @Suppress("DEPRECATION")
     private fun readCurrentSsid(caps: NetworkCapabilities?): String? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -93,6 +192,22 @@ class GatewayHealthProber(context: Context) {
             sanitizeSsid(wm?.connectionInfo?.ssid)
         } catch (_: SecurityException) {
             null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readCurrentRssi(caps: NetworkCapabilities?): Int? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val transportInfo = caps?.transportInfo
+            if (transportInfo is WifiInfo && transportInfo.rssi in -127..-1) {
+                return transportInfo.rssi
+            }
+        }
+        return try {
+            val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wm?.connectionInfo?.rssi?.takeIf { it in -127..-1 }
         } catch (_: Exception) {
             null
         }

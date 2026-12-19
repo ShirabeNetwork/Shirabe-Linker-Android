@@ -7,4 +7,6 @@ interface IShizukuProxyService {
     String applyGlobalProxy(String hostPort, String exclusionCsv) = 1;
     String clearGlobalProxy() = 2;
     String grantWriteSecureSettings(String packageName) = 3;
+    String readWifiStatus() = 4;
+    String listWifiScanResults() = 5;
 }

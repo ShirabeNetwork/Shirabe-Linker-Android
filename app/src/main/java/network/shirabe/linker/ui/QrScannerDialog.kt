@@ -62,8 +62,8 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import network.shirabe.linker.core.CompanionQRPayload
 import network.shirabe.linker.core.L10nKey
-import network.shirabe.linker.core.ParsedKirikaPairingFragment
 import network.shirabe.linker.service.GatewayUiState
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -101,10 +101,11 @@ fun QrScannerDialog(
     }
 
     fun handleDetected(raw: String) {
+        if (state.isStartingPairing || state.pendingPairingSas != null) return
         val clean = raw.trim()
         if (clean.isEmpty()) return
-        val isPairingFragment = runCatching { ParsedKirikaPairingFragment.parse(clean) }.isSuccess
-        if (isPairingFragment) {
+        val parsed = CompanionQRPayload.parse(clean)
+        if (parsed?.sourceKind is CompanionQRPayload.SourceKind.ShirabePairingLink) {
             localError = null
             onStartNativePairing(clean)
             return
@@ -218,6 +219,29 @@ fun QrScannerDialog(
                                 fontSize = 13.sp,
                             )
                         }
+                    }
+                }
+            } else if (state.isStartingPairing) {
+                ShirabeCard(palette = p) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ShirabeLinkerPulseMark(palette = p, size = 40.dp)
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            color = p.accent.toColor(),
+                            strokeWidth = 2.5.dp,
+                        )
+                        Text(
+                            text = state.t(L10nKey.PAIR_CONNECTING),
+                            color = p.textSecondary.toColor(),
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
+                        )
                     }
                 }
             } else {

@@ -99,6 +99,14 @@ data class ProxySpec(
         fun shizukuSelfGrantArgs(packageName: String = PACKAGE_NAME): List<String> =
             listOf("pm", "grant", packageName, PERMISSION_WRITE_SECURE_SETTINGS)
 
+        /** Returns read-only argv for querying active Wi-Fi status via Shizuku without Location permission. */
+        fun shizukuWifiStatusArgs(): List<String> =
+            listOf("cmd", "wifi", "status")
+
+        /** Returns read-only argv for listing nearby visible Wi-Fi scan results via Shizuku without Location permission. */
+        fun shizukuWifiScanResultsArgs(): List<String> =
+            listOf("cmd", "wifi", "list-scan-results")
+
         /** Interprets a raw `Settings.Global.HTTP_PROXY` read-back string as active or cleared. */
         fun isProxyActiveValue(raw: String?): Boolean {
             val clean = raw?.trim().orEmpty()
