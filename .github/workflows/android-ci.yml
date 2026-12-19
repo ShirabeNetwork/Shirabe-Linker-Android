@@ -1,0 +1,56 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Unit Test & Lint (Zero-VPN Android)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Run Unit Tests, Lint & Build Debug/Release APKs
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease
+
+      - name: Stage Named APK Artifacts
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/ShirabeLinker-Android-debug.apk
+          cp app/build/outputs/apk/release/app-release-unsigned.apk dist/ShirabeLinker-Android-release-unsigned.apk
+          ls -lh dist/
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShirabeLinker-Android-debug
+          path: dist/ShirabeLinker-Android-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Release Unsigned APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShirabeLinker-Android-release-unsigned
+          path: dist/ShirabeLinker-Android-release-unsigned.apk
+          if-no-files-found: error

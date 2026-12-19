@@ -1,0 +1,91 @@
+package network.shirabe.linker.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ThemeIconLocalizationTest {
+
+    @Test
+    fun allSixLocalesHaveCompleteNonEmptyTranslationsAndZeroBiometrics() {
+        assertEquals(6, CompanionLocale.entries.size)
+        val forbiddenBiometricTerms = listOf(
+            "face id",
+            "touch id",
+            "windows hello",
+            "fingerprint",
+            "biometric",
+            "指纹",
+            "面容",
+            "生物识别",
+        )
+
+        for (key in L10nKey.entries) {
+            val table = L10n.translations[key]
+            assertTrue("Missing translation table for $key", table != null)
+            for (locale in CompanionLocale.entries) {
+                val value = L10n.tr(key, locale)
+                assertTrue("Empty translation for $key [$locale]", value.trim().isNotEmpty())
+                assertNotEquals("Fallback enum name leaked for $key [$locale]", key.name, value)
+                val lower = value.lowercase()
+                for (forbidden in forbiddenBiometricTerms) {
+                    assertFalse(
+                        "Zero-biometrics invariant violated in $key [$locale]: $value",
+                        lower.contains(forbidden),
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun fourShirabeThemesMatchDesktopAndIosExactHexTokens() {
+        assertEquals(4, ShirabeThemeScheme.entries.size)
+
+        val darkGold = ShirabeThemeScheme.GRAPHITE_GOLD.palette
+        assertTrue(darkGold.isDark)
+        assertEquals("#1C1B1A", darkGold.windowBg.hexString)
+        assertEquals("#272624", darkGold.cardBg.hexString)
+        assertEquals("#E2A345", darkGold.accent.hexString)
+        assertEquals("#E5735C", darkGold.statusDanger.hexString)
+
+        val darkMono = ShirabeThemeScheme.GRAPHITE_MONO.palette
+        assertTrue(darkMono.isDark)
+        assertEquals("#141414", darkMono.windowBg.hexString)
+        assertEquals("#EDEBE7", darkMono.accent.hexString)
+
+        val paperMono = ShirabeThemeScheme.PAPER_MONO.palette
+        assertFalse(paperMono.isDark)
+        assertEquals("#F6F5F2", paperMono.windowBg.hexString)
+        assertEquals("#1C1B1A", paperMono.accent.hexString)
+
+        val lightGold = ShirabeThemeScheme.GRAPHITE_GOLD_LIGHT.palette
+        assertFalse(lightGold.isDark)
+        assertEquals("#F6F5F2", lightGold.windowBg.hexString)
+        assertEquals("#A0691B", lightGold.accent.hexString)
+    }
+
+    @Test
+    fun appIconCatalogHasSixUniqueNeutralEcgVariantsAndSingleDefault() {
+        val icons = AppIconVariant.entries
+        assertEquals(6, icons.size)
+        assertEquals(6, icons.map { it.id }.toSet().size)
+        assertEquals(6, icons.map { it.aliasClassName }.toSet().size)
+
+        val defaults = icons.filter { it.isDefault }
+        assertEquals(1, defaults.size)
+        assertEquals(AppIconVariant.PULSE_DEFAULT, defaults.single())
+        assertEquals("#DF4D45", AppIconVariant.PULSE_DEFAULT.previewStrokeLeft.hexString)
+        assertEquals("#E0A63E", AppIconVariant.PULSE_DEFAULT.previewStrokeRight.hexString)
+
+        // Verify round-trip lookup
+        for (icon in icons) {
+            assertEquals(icon, AppIconVariant.fromId(icon.id))
+            for (locale in CompanionLocale.entries) {
+                assertTrue(L10n.tr(icon.labelKey, locale).isNotBlank())
+            }
+        }
+    }
+}
