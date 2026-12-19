@@ -54,6 +54,14 @@ class ThemeIconLocalizationTest {
             L10nKey.PICK_WIFI_MANUAL_LABEL,
             L10nKey.PICK_WIFI_SKIP,
             L10nKey.PICK_WIFI_SAVED_TOAST,
+            L10nKey.PICK_WIFI_AUTO_DETECTED_TOAST,
+            L10nKey.CHANGE_WIFI_BUTTON,
+            L10nKey.STATUS_GATEWAY_PAUSED,
+            L10nKey.GATEWAY_PAUSED_RESTARTING,
+            L10nKey.GATEWAY_PAUSED_DISABLED,
+            L10nKey.GATEWAY_PAUSED_ENHANCED_OFF,
+            L10nKey.GATEWAY_PAUSED_SHUTTING_DOWN,
+            L10nKey.GATEWAY_PAIRING_REVOKED_NOTICE,
         )
         for (key in wifiPickerKeys) {
             val table = L10n.translations[key]!!

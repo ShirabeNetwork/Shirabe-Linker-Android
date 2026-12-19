@@ -82,11 +82,14 @@ fun WifiSsidPickerDialog(
     val context = LocalContext.current
     val discovery = state.wifiDiscovery
 
-    val selectedSsids = remember(host.id) { mutableStateListOf<String>() }
+    val selectedSsids = remember(host.id, host.normalizedSsids) {
+        mutableStateListOf<String>().apply { addAll(host.normalizedSsids) }
+    }
     var userEditedSelection by remember(host.id) { mutableStateOf(false) }
     var manualSsid by remember(host.id) { mutableStateOf("") }
 
-    // Pre-select the currently connected Wi-Fi once on initial discovery for a 1-tap Save happy path.
+    // Pre-select the currently connected active Wi-Fi once on initial discovery when no SSID is
+    // selected yet (never picks an arbitrary non-connected scan result).
     LaunchedEffect(discovery.connectedSsid) {
         val connected = discovery.connectedSsid
         if (!userEditedSelection && selectedSsids.isEmpty() && !connected.isNullOrBlank()) {

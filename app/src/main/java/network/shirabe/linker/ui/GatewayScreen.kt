@@ -51,6 +51,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import network.shirabe.linker.core.DEFAULT_KIRIKA_TUN_DNS_IPV4
 import network.shirabe.linker.core.GatewayHostProfile
+import network.shirabe.linker.core.GatewayLifecycleState
+import network.shirabe.linker.core.GatewayOfflineReason
 import network.shirabe.linker.core.L10nKey
 import network.shirabe.linker.core.PacScriptGenerator
 import network.shirabe.linker.core.ProxySpec
@@ -64,6 +66,7 @@ fun GatewayScreen(
     onToggleProxy: (Boolean) -> Unit,
     onProbeNow: () -> Unit,
     onSyncDeviceNow: () -> Unit,
+    onChangeHomeWifi: (String) -> Unit,
     onOpenQrScanner: () -> Unit,
     onOpenHostEditor: (GatewayHostProfile?) -> Unit,
     onOpenWebUi: (String) -> Unit,
@@ -103,6 +106,7 @@ fun GatewayScreen(
                     state = state,
                     host = host,
                     onToggleProxy = onToggleProxy,
+                    onChangeHomeWifi = { onChangeHomeWifi(host.id) },
                     onOpenWebUi = onOpenWebUi,
                     onOpenCaGuide = onOpenCaGuide,
                 )
@@ -180,11 +184,14 @@ private fun HeroStatusCard(
     state: GatewayUiState,
     host: GatewayHostProfile,
     onToggleProxy: (Boolean) -> Unit,
+    onChangeHomeWifi: () -> Unit,
     onOpenWebUi: (String) -> Unit,
     onOpenCaGuide: () -> Unit,
 ) {
     val p = state.palette
     val (statusTitle, statusColor) = when {
+        state.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED ->
+            state.t(L10nKey.STATUS_GATEWAY_PAUSED) to p.statusWarn.toColor()
         state.selfHealPhase == SelfHealStateMachine.Phase.AUTO_PAUSED ->
             state.t(L10nKey.STATUS_AUTO_PAUSED) to p.statusWarn.toColor()
         state.userWantsProxyEnabled && state.privilegeStatus.isGlobalProxyActive ->
@@ -339,6 +346,20 @@ private fun HeroStatusCard(
                     text = pillText,
                     fg = if (matched) p.statusOk.toColor() else p.textSecondary.toColor(),
                     bg = if (matched) p.statusOk.toColor().copy(alpha = 0.16f) else p.pillBg.toColor(),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(p.accentSoft.toColor())
+                    .clickable(onClick = onChangeHomeWifi)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = state.t(L10nKey.CHANGE_WIFI_BUTTON),
+                    color = p.accent.toColor(),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
                 )
             }
         }
@@ -661,11 +682,24 @@ private fun HeartbeatCard(
     onProbeNow: () -> Unit,
 ) {
     val p = state.palette
-    val (phaseColor: Color, phaseText: String) = when (state.selfHealPhase) {
-        SelfHealStateMachine.Phase.HEALTHY -> p.statusOk.toColor() to state.t(L10nKey.HEARTBEAT_HEALTHY)
-        SelfHealStateMachine.Phase.DEGRADED -> p.statusWarn.toColor() to state.t(L10nKey.HEARTBEAT_DEGRADED)
-        SelfHealStateMachine.Phase.AUTO_PAUSED -> p.statusDanger.toColor() to state.t(L10nKey.HEARTBEAT_AUTO_PAUSED)
-        SelfHealStateMachine.Phase.IDLE -> p.textTertiary.toColor() to state.t(L10nKey.HEARTBEAT_IDLE)
+    val (phaseColor: Color, phaseText: String) = when {
+        state.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED -> {
+            val pausedKey = when (state.gatewayOfflineReason) {
+                GatewayOfflineReason.RESTARTING -> L10nKey.GATEWAY_PAUSED_RESTARTING
+                GatewayOfflineReason.ENHANCED_MODE_DISABLED -> L10nKey.GATEWAY_PAUSED_ENHANCED_OFF
+                GatewayOfflineReason.SHUTTING_DOWN -> L10nKey.GATEWAY_PAUSED_SHUTTING_DOWN
+                else -> L10nKey.GATEWAY_PAUSED_DISABLED
+            }
+            p.statusWarn.toColor() to state.t(pausedKey)
+        }
+        state.selfHealPhase == SelfHealStateMachine.Phase.HEALTHY ->
+            p.statusOk.toColor() to state.t(L10nKey.HEARTBEAT_HEALTHY)
+        state.selfHealPhase == SelfHealStateMachine.Phase.DEGRADED ->
+            p.statusWarn.toColor() to state.t(L10nKey.HEARTBEAT_DEGRADED)
+        state.selfHealPhase == SelfHealStateMachine.Phase.AUTO_PAUSED ->
+            p.statusDanger.toColor() to state.t(L10nKey.HEARTBEAT_AUTO_PAUSED)
+        else ->
+            p.textTertiary.toColor() to state.t(L10nKey.HEARTBEAT_IDLE)
     }
 
     ShirabeCard(palette = p) {

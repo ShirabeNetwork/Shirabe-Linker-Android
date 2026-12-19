@@ -17,18 +17,29 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import network.shirabe.linker.BuildConfig
 import network.shirabe.linker.core.AppIconVariant
+import network.shirabe.linker.core.CompanionDeviceMetadata
+import network.shirabe.linker.core.CompanionGatewaySseEvent
 import network.shirabe.linker.core.CompanionHeartbeatPolicy
 import network.shirabe.linker.core.CompanionHeartbeatTrigger
 import network.shirabe.linker.core.CompanionLocale
 import network.shirabe.linker.core.CompanionQRPayload
+import network.shirabe.linker.core.DEFAULT_COMPANION_EVENTS_PATH
+import network.shirabe.linker.core.DeviceMetadataClassifier
 import network.shirabe.linker.core.GatewayHostProfile
+import network.shirabe.linker.core.GatewayLifecycleAction
+import network.shirabe.linker.core.GatewayLifecycleState
+import network.shirabe.linker.core.GatewayLifecycleStateMachine
+import network.shirabe.linker.core.GatewayOfflineReason
 import network.shirabe.linker.core.HealthProbeSnapshot
+import network.shirabe.linker.core.HomeSsidResolutionSource
+import network.shirabe.linker.core.HomeWifiSsidResolver
 import network.shirabe.linker.core.KirikaCrypto
 import network.shirabe.linker.core.L10n
 import network.shirabe.linker.core.L10nKey
@@ -41,10 +52,13 @@ import network.shirabe.linker.core.SelfRegisterCompanionDeviceRequestDto
 import network.shirabe.linker.core.ShirabePalette
 import network.shirabe.linker.core.ShirabeThemeScheme
 import network.shirabe.linker.core.WifiDiscoveryResult
+import network.shirabe.linker.core.WifiShellOutputParser
 import network.shirabe.linker.data.AppPreferencesStore
 import network.shirabe.linker.data.PersistedAppConfig
 import network.shirabe.linker.data.SecureVault
 import network.shirabe.linker.net.ActiveKirikaSession
+import network.shirabe.linker.net.CompanionSseStreamResult
+import network.shirabe.linker.net.GatewayHealthProbeOutcome
 import network.shirabe.linker.net.KirikaRpcClient
 import network.shirabe.linker.net.KirikaRpcException
 import network.shirabe.linker.net.PairingPollStatus
@@ -78,6 +92,9 @@ data class GatewayUiState(
     val currentSsid: String? = null,
     val localIpv4: String = "",
     val selfHealPhase: SelfHealStateMachine.Phase = SelfHealStateMachine.Phase.IDLE,
+    val gatewayLifecycleState: GatewayLifecycleState = GatewayLifecycleState.IDLE,
+    val gatewayOfflineReason: GatewayOfflineReason? = null,
+    val gatewaySseConnected: Boolean = false,
     val lastProbe: HealthProbeSnapshot? = null,
     val isBusy: Boolean = false,
     val isSyncingDevice: Boolean = false,
@@ -125,8 +142,12 @@ class GatewayCoordinator(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val reconcileMutex = Mutex()
     private val syncMutex = Mutex()
+    private val lifecycleMutex = Mutex()
+    private val actionExecutionMutex = Mutex()
     private val selfHeal = SelfHealStateMachine()
+    private val lifecycleStateMachine = GatewayLifecycleStateMachine()
     private val activeSessions = ConcurrentHashMap<String, ActiveKirikaSession>()
+    private val sseUnsupportedHosts = ConcurrentHashMap.newKeySet<String>()
     private val lastReportedIpv4ByHost = ConcurrentHashMap<String, String>()
     private val lastReportedSsidByHost = ConcurrentHashMap<String, String>()
     private val lastSyncAttemptByHost = ConcurrentHashMap<String, Long>()
@@ -144,6 +165,10 @@ class GatewayCoordinator(
 
     private var pairingJob: Job? = null
     private var toastJob: Job? = null
+    private var sseJob: Job? = null
+    private var sseHostId: String? = null
+    private var standbyHealthJob: Job? = null
+    private var standbyHealthHostId: String? = null
 
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<GatewayUiState> = _state.asStateFlow()
@@ -418,14 +443,25 @@ class GatewayCoordinator(
             val currentState = _state.value
             val host = currentState.activeHost
             if (host == null || host.sanitizedHost.isEmpty()) {
+                stopGatewayLifecycleLoops()
                 selfHeal.reset()
-                _state.update { it.copy(selfHealPhase = selfHeal.phase, lastProbe = null) }
+                lifecycleMutex.withLock { lifecycleStateMachine.reset() }
+                _state.update {
+                    it.copy(
+                        selfHealPhase = selfHeal.phase,
+                        gatewayLifecycleState = GatewayLifecycleState.IDLE,
+                        gatewayOfflineReason = null,
+                        gatewaySseConnected = false,
+                        lastProbe = null,
+                    )
+                }
                 requestTileUpdate()
                 return@withLock
             }
 
             val onTargetWifi = wifi.isOnWifi && host.matchesWifiSsid(resolvedSsid)
             if (!onTargetWifi) {
+                stopGatewaySse()
                 val departAction = selfHeal.recordNetworkDeparted(proxyCurrentlyApplied = priv.isGlobalProxyActive)
                 if (departAction == SelfHealStateMachine.Action.PAUSE_PROXY && priv.isReady) {
                     proxyController.clearProxy(currentState.backendPreference)
@@ -435,9 +471,25 @@ class GatewayCoordinator(
                     it.copy(
                         privilegeStatus = updatedPriv,
                         selfHealPhase = selfHeal.phase,
+                        gatewaySseConnected = false,
                         lastProbe = selfHeal.lastProbe,
                     )
                 }
+                requestTileUpdate()
+                return@withLock
+            }
+
+            // While in Gateway Standby/Paused state, NEVER re-apply proxy from a raw TCP probe.
+            // Keep HTTP_PROXY cleared (:0) and trigger a signed GET /health recovery probe instead.
+            val currentLifecycle = lifecycleMutex.withLock { lifecycleStateMachine.state }
+            if (currentLifecycle == GatewayLifecycleState.STANDBY_PAUSED && host.pairedIdentity != null) {
+                if (priv.isGlobalProxyActive && priv.isReady) {
+                    proxyController.clearProxy(currentState.backendPreference)
+                }
+                val updatedPriv = proxyController.inspectStatus(currentState.backendPreference)
+                _state.update { it.copy(privilegeStatus = updatedPriv) }
+                ensureStandbyHealthPolling(host.id)
+                scope.launch { probeStandbyHealthOnce(host.id) }
                 requestTileUpdate()
                 return@withLock
             }
@@ -523,6 +575,10 @@ class GatewayCoordinator(
                 }
             }
 
+            if (snapshot.reachable && host.pairedIdentity != null && currentLifecycle != GatewayLifecycleState.REVOKED) {
+                ensureGatewaySseSubscribed(host.id)
+            }
+
             val finalPriv = proxyController.inspectStatus(_state.value.backendPreference)
             _state.update { it.copy(privilegeStatus = finalPriv) }
             requestTileUpdate()
@@ -553,11 +609,16 @@ class GatewayCoordinator(
     }
 
     fun selectHost(hostId: String) {
+        stopGatewayLifecycleLoops()
         selfHeal.reset()
+        scope.launch { lifecycleMutex.withLock { lifecycleStateMachine.reset() } }
         _state.update {
             it.copy(
                 activeHostId = hostId,
                 selfHealPhase = selfHeal.phase,
+                gatewayLifecycleState = GatewayLifecycleState.IDLE,
+                gatewayOfflineReason = null,
+                gatewaySseConnected = false,
                 lastProbe = null,
             )
         }
@@ -566,12 +627,17 @@ class GatewayCoordinator(
     }
 
     fun deleteHost(hostId: String) {
+        if (sseHostId == hostId || standbyHealthHostId == hostId || _state.value.activeHost?.id == hostId) {
+            stopGatewayLifecycleLoops()
+            scope.launch { lifecycleMutex.withLock { lifecycleStateMachine.reset() } }
+        }
         val doomed = _state.value.hosts.firstOrNull { it.id == hostId }
         if (doomed != null) {
             vault.delete("relay-token-${doomed.id}")
             doomed.pairedIdentity?.vaultPrivateKeyId?.let { vault.delete(it) }
         }
         activeSessions.remove(hostId)
+        sseUnsupportedHosts.remove(hostId)
         lastReportedIpv4ByHost.remove(hostId)
         lastReportedSsidByHost.remove(hostId)
         lastSyncAttemptByHost.remove(hostId)
@@ -579,7 +645,13 @@ class GatewayCoordinator(
         _state.update { current ->
             val remaining = current.hosts.filterNot { it.id == hostId }
             val nextActive = if (current.activeHostId == hostId) remaining.firstOrNull()?.id else current.activeHostId
-            current.copy(hosts = remaining, activeHostId = nextActive)
+            current.copy(
+                hosts = remaining,
+                activeHostId = nextActive,
+                gatewayLifecycleState = if (current.activeHostId == hostId) GatewayLifecycleState.IDLE else current.gatewayLifecycleState,
+                gatewayOfflineReason = if (current.activeHostId == hostId) null else current.gatewayOfflineReason,
+                gatewaySseConnected = if (current.activeHostId == hostId) false else current.gatewaySseConnected,
+            )
         }
         persistCurrentState()
         requestTileUpdate()
@@ -627,11 +699,12 @@ class GatewayCoordinator(
             hostAddress = parsed.hostAddress,
         )
 
-        val ssids = base.targetSsids.toMutableList()
-        val suggested = parsed.suggestedSsid
-        if (!suggested.isNullOrBlank() && !ssids.contains(suggested)) {
-            ssids.add(suggested)
-        }
+        val immediateActiveSsid = if (_state.value.isOnWifi) _state.value.currentSsid else null
+        val ssidResolution = HomeWifiSsidResolver.resolveAfterPairing(
+            qrSuggestedSsid = parsed.suggestedSsid,
+            existingTargetSsids = base.targetSsids,
+            activeConnectedSsid = immediateActiveSsid,
+        )
 
         val updated = base.copy(
             hostAddress = parsed.hostAddress,
@@ -639,24 +712,82 @@ class GatewayCoordinator(
             webUiUsesHttps = parsed.webUiUsesHttps,
             httpProxyPort = parsed.httpProxyPort ?: base.httpProxyPort,
             gatewayCertFingerprint = parsed.gatewayCertFingerprint ?: base.gatewayCertFingerprint,
-            targetSsids = ssids,
+            targetSsids = ssidResolution.resolvedSsids,
         )
         upsertHost(updated, bearerToken = parsed.bearerToken, probeAfter = true)
         _state.update { current ->
-            current.copy(
-                activeHostId = updated.id,
-                pendingSsidPickerHostId = if (updated.normalizedSsids.isEmpty()) updated.id else current.pendingSsidPickerHostId,
-            )
+            current.copy(activeHostId = updated.id)
         }
         persistCurrentState()
-        showToast(_state.value.t(L10nKey.QR_IMPORTED_TOAST))
-        if (updated.normalizedSsids.isEmpty()) {
-            scope.launch { discoverWifiNetworks(triggerActiveScan = false) }
+        when (ssidResolution.source) {
+            HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI -> {
+                showToast("${_state.value.t(L10nKey.PICK_WIFI_AUTO_DETECTED_TOAST)}: ${ssidResolution.autoSelectedSsid}")
+            }
+            HomeSsidResolutionSource.NEEDS_MANUAL_PICKER -> {
+                showToast(_state.value.t(L10nKey.QR_IMPORTED_TOAST))
+                scope.launch { resolveMissingHomeSsidOrOpenPicker(updated.id) }
+            }
+            else -> {
+                showToast(_state.value.t(L10nKey.QR_IMPORTED_TOAST))
+            }
         }
         return Result.success(updated)
     }
 
     // MARK: - Wi-Fi SSID Discovery & Intermediate Picker
+
+    fun openSsidPickerForHost(hostId: String) {
+        _state.update { it.copy(pendingSsidPickerHostId = hostId) }
+        scope.launch { discoverWifiNetworks(triggerActiveScan = false) }
+    }
+
+    private suspend fun resolveActiveConnectedWifiSsid(): String? {
+        val wifi = healthProber.inspectWifiEnvironment()
+        if (!wifi.isOnWifi) return null
+        val priv = proxyController.inspectStatus(_state.value.backendPreference)
+        val shizukuSsid = if (priv.shizukuBinderAlive && priv.shizukuPermissionGranted) {
+            proxyController.readCurrentWifiSsidViaShizuku()
+        } else {
+            null
+        }
+        val active = WifiShellOutputParser.sanitizeScannedSsid(shizukuSsid)
+            ?: WifiShellOutputParser.sanitizeScannedSsid(wifi.ssid)
+            ?: WifiShellOutputParser.sanitizeScannedSsid(_state.value.currentSsid)
+        if (active != null) {
+            _state.update { it.copy(isOnWifi = true, currentSsid = active) }
+        }
+        return active
+    }
+
+    private suspend fun resolveMissingHomeSsidOrOpenPicker(hostId: String) {
+        val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: return
+        if (host.normalizedSsids.isNotEmpty()) return
+
+        val activeSsid = resolveActiveConnectedWifiSsid()
+        val resolution = HomeWifiSsidResolver.resolveAfterPairing(
+            qrSuggestedSsid = null,
+            existingTargetSsids = host.targetSsids,
+            activeConnectedSsid = activeSsid,
+        )
+        if (resolution.source == HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI) {
+            _state.update { current ->
+                val updatedHosts = current.hosts.map { candidate ->
+                    if (candidate.id == hostId && candidate.normalizedSsids.isEmpty()) {
+                        candidate.copy(targetSsids = resolution.resolvedSsids)
+                    } else {
+                        candidate
+                    }
+                }
+                current.copy(hosts = updatedHosts)
+            }
+            persistCurrentState()
+            showToast("${_state.value.t(L10nKey.PICK_WIFI_AUTO_DETECTED_TOAST)}: ${resolution.autoSelectedSsid}")
+            refreshEnvironmentAndProbe()
+        } else if (resolution.shouldShowPicker) {
+            _state.update { it.copy(pendingSsidPickerHostId = hostId) }
+            discoverWifiNetworks(triggerActiveScan = false)
+        }
+    }
 
     suspend fun discoverWifiNetworks(triggerActiveScan: Boolean = false) {
         _state.update { it.copy(isScanningWifi = true) }
@@ -719,7 +850,7 @@ class GatewayCoordinator(
         pairingJob = scope.launch {
             try {
                 val fragment = ParsedKirikaPairingFragment.parse(rawUrl)
-                val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+                val deviceLabel = collectDeviceMetadata().deviceName
                 val pending = rpcClient.beginPairing(
                     fragment = fragment,
                     displayName = "$deviceLabel (Shirabe Linker Android)",
@@ -773,30 +904,48 @@ class GatewayCoordinator(
                                 hostAddress = hostAddr,
                             )
                             val nonZeroFp = fragment.targetCertFpHex.takeUnless { fp -> fp.all { it == '0' } }
-
-                            val ssids = base.targetSsids.toMutableList()
-                            val suggested = fragment.suggestedSsid
-                            if (!suggested.isNullOrBlank() && !ssids.contains(suggested)) {
-                                ssids.add(suggested)
-                            }
+                            val activeSsid = resolveActiveConnectedWifiSsid()
+                            val ssidResolution = HomeWifiSsidResolver.resolveAfterPairing(
+                                qrSuggestedSsid = fragment.suggestedSsid,
+                                existingTargetSsids = base.targetSsids,
+                                activeConnectedSsid = activeSsid,
+                            )
 
                             val updated = base.copy(
                                 hostAddress = hostAddr,
                                 webUiPort = webPort,
                                 webUiUsesHttps = isHttps,
                                 gatewayCertFingerprint = nonZeroFp ?: base.gatewayCertFingerprint,
-                                targetSsids = ssids,
+                                targetSsids = ssidResolution.resolvedSsids,
                                 pairedIdentity = identity,
                             )
+                            stopGatewayLifecycleLoops()
+                            sseUnsupportedHosts.remove(updated.id)
+                            activeSessions.remove(updated.id)
+                            lifecycleMutex.withLock { lifecycleStateMachine.reset() }
                             upsertHost(updated, probeAfter = false)
-                            _state.update { it.copy(activeHostId = updated.id) }
+                            _state.update {
+                                it.copy(
+                                    activeHostId = updated.id,
+                                    gatewayLifecycleState = GatewayLifecycleState.IDLE,
+                                    gatewayOfflineReason = null,
+                                    gatewaySseConnected = false,
+                                    lastError = null,
+                                )
+                            }
                             persistCurrentState()
-                            showToast(_state.value.t(L10nKey.PAIR_APPROVED_TOAST))
-                            syncCompanionRegistration(silent = true)
+                            if (ssidResolution.source == HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI) {
+                                showToast(
+                                    "${_state.value.t(L10nKey.PAIR_APPROVED_TOAST)} · ${ssidResolution.autoSelectedSsid}",
+                                )
+                            } else {
+                                showToast(_state.value.t(L10nKey.PAIR_APPROVED_TOAST))
+                            }
+                            syncCompanionRegistration(silent = true, expectedHostId = updated.id)
                             refreshEnvironmentAndProbe()
                             onCompleted()
                             val latestHost = _state.value.hosts.firstOrNull { it.id == updated.id } ?: updated
-                            if (latestHost.normalizedSsids.isEmpty()) {
+                            if (latestHost.normalizedSsids.isEmpty() && ssidResolution.shouldShowPicker) {
                                 _state.update { it.copy(pendingSsidPickerHostId = latestHost.id) }
                                 discoverWifiNetworks(triggerActiveScan = false)
                             }
@@ -831,9 +980,10 @@ class GatewayCoordinator(
         observedWifiIpv4: String? = null,
         observedSsid: String? = null,
         expectedHostId: String? = null,
-    ) = withContext(Dispatchers.IO) {
-        if (silent) {
-            if (!syncMutex.tryLock()) return@withContext
+        waitForLock: Boolean = !silent,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!waitForLock) {
+            if (!syncMutex.tryLock()) return@withContext false
         } else {
             syncMutex.lock()
         }
@@ -841,11 +991,10 @@ class GatewayCoordinator(
         var syncedHostId: String? = null
         try {
             val current = _state.value
-            val host = current.activeHost ?: return@withContext
-            if (expectedHostId != null && host.id != expectedHostId) return@withContext
-            val origin = host.webUiBaseUrl ?: return@withContext
-            val identity = host.pairedIdentity ?: return@withContext
-            val privKeyRaw = vault.readBytes(identity.vaultPrivateKeyId) ?: return@withContext
+            val host = current.activeHost ?: return@withContext false
+            if (expectedHostId != null && host.id != expectedHostId) return@withContext false
+            val origin = host.webUiBaseUrl ?: return@withContext false
+            if (host.pairedIdentity == null) return@withContext false
 
             syncedHostId = host.id
             _state.update { it.copy(isSyncingDevice = true) }
@@ -853,20 +1002,8 @@ class GatewayCoordinator(
             val nowSecs = System.currentTimeMillis() / 1000L
             lastSyncAttemptByHost[host.id] = nowSecs
 
-            val existing = activeSessions[host.id]
             val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
-            val session = if (existing != null &&
-                nowSecs + existing.clockOffsetSecs < existing.expiresUnixSecs - 15L
-            ) {
-                existing
-            } else {
-                rpcClient.performHandshake(
-                    hostOrigin = origin,
-                    pinnedFp = pinnedFp,
-                    identity = identity,
-                    privateKeyRaw32 = privKeyRaw,
-                ).also { activeSessions[host.id] = it }
-            }
+            val session = getOrCreateSession(host, forceRefresh = false) ?: return@withContext false
 
             val wifi = healthProber.inspectWifiEnvironment()
             val resolvedSsid = resolveCurrentSsid(wifi, _state.value.privilegeStatus)
@@ -877,23 +1014,44 @@ class GatewayCoordinator(
                 ""
             }
             val syncedReconnectGen = wifiReconnectGeneration.get()
+            val deviceMeta = collectDeviceMetadata()
             val req = SelfRegisterCompanionDeviceRequestDto(
-                deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-                deviceModel = Build.MODEL.orEmpty(),
-                osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+                deviceName = deviceMeta.deviceName,
+                deviceModel = deviceMeta.deviceModel,
+                osVersion = deviceMeta.osVersion,
                 appVersion = BuildConfig.VERSION_NAME,
                 currentSsid = resolvedSsid.orEmpty(),
                 reportedLanIpv4 = reportedIpv4,
                 wantsDhcpRegistration = true,
                 requestRelayBootstrap = true,
+                deviceKind = deviceMeta.deviceKind,
+                modelIdentifier = deviceMeta.modelIdentifier,
+                osName = deviceMeta.osName,
+                cpuArch = deviceMeta.cpuArch,
+                chipName = deviceMeta.chipName,
             )
 
-            val resp = rpcClient.selfRegisterCompanionDevice(
-                hostOrigin = origin,
-                pinnedFp = pinnedFp,
-                session = session,
-                request = req,
-            )
+            val resp = try {
+                rpcClient.selfRegisterCompanionDevice(
+                    hostOrigin = origin,
+                    pinnedFp = pinnedFp,
+                    session = session,
+                    request = req,
+                )
+            } catch (httpErr: KirikaRpcException.HttpStatus) {
+                if (httpErr.code == 401) {
+                    val refreshedSession = getOrCreateSession(host, forceRefresh = true)
+                        ?: throw httpErr
+                    rpcClient.selfRegisterCompanionDevice(
+                        hostOrigin = origin,
+                        pinnedFp = pinnedFp,
+                        session = refreshedSession,
+                        request = req,
+                    )
+                } else {
+                    throw httpErr
+                }
+            }
 
             val snap = resp.toSnapshot()
             val boot = resp.relayBootstrap
@@ -915,10 +1073,32 @@ class GatewayCoordinator(
                 httpProxyPort = boot?.validHttpProxyPort ?: latestHost.httpProxyPort,
                 excludedDomains = boot?.excludedDomains?.takeIf { it.isNotEmpty() } ?: latestHost.excludedDomains,
             )
-            upsertHost(updatedHost, bearerToken = boot?.relayBearerToken, probeAfter = false)
+            val freshRelayToken = if (boot?.masqueAvailable == true) {
+                boot.relayBearerToken?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            if (freshRelayToken == null) {
+                // Never leave stale relay credentials in vault when relay is unavailable.
+                vault.delete("relay-token-${host.id}")
+            }
+            if (resp.eventsPath != null) {
+                sseUnsupportedHosts.remove(host.id)
+            }
+            upsertHost(updatedHost, bearerToken = freshRelayToken, probeAfter = false)
             if (!silent) {
                 showToast(_state.value.t(L10nKey.DEVICE_SYNC_PAIRED))
             }
+
+            val lifecycleNow = lifecycleMutex.withLock { lifecycleStateMachine.state }
+            if (wifi.isOnWifi &&
+                updatedHost.matchesWifiSsid(resolvedSsid) &&
+                lifecycleNow != GatewayLifecycleState.STANDBY_PAUSED &&
+                lifecycleNow != GatewayLifecycleState.REVOKED
+            ) {
+                ensureGatewaySseSubscribed(host.id)
+            }
+            true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: KirikaRpcException.Unimplemented) {
@@ -931,14 +1111,503 @@ class GatewayCoordinator(
             if (!silent) {
                 _state.update { it.copy(lastError = KirikaRpcException.Unimplemented().message) }
             }
+            false
         } catch (e: Exception) {
-            syncedHostId?.let { activeSessions.remove(it) }
+            syncedHostId?.let { hostId ->
+                activeSessions.remove(hostId)
+                // Never keep stale relay credentials across refresh failures.
+                clearCachedRelayCredentialsForHost(hostId)
+            }
             if (!silent) {
                 _state.update { it.copy(lastError = e.message ?: e.javaClass.simpleName) }
             }
+            false
         } finally {
             _state.update { it.copy(isSyncingDevice = false) }
             syncMutex.unlock()
+        }
+    }
+
+    // MARK: - Bidirectional Gateway Lifecycle SSE & Standby Auto-Resume
+
+    private fun collectDeviceMetadata(): CompanionDeviceMetadata {
+        val smallestWidthDp = runCatching {
+            appContext.resources.configuration.smallestScreenWidthDp
+        }.getOrDefault(0)
+        val pm = appContext.packageManager
+        val hasTabletFeature = runCatching {
+            pm.hasSystemFeature("android.hardware.type.tablet") ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
+                    pm.hasSystemFeature(PackageManager.FEATURE_PC))
+        }.getOrDefault(false)
+        val socManufacturer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MANUFACTURER
+        } else {
+            null
+        }
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MODEL
+        } else {
+            null
+        }
+        return DeviceMetadataClassifier.buildMetadata(
+            manufacturer = Build.MANUFACTURER,
+            model = Build.MODEL,
+            device = Build.DEVICE,
+            release = Build.VERSION.RELEASE,
+            sdkInt = Build.VERSION.SDK_INT,
+            supportedAbis = Build.SUPPORTED_ABIS?.toList().orEmpty(),
+            socManufacturer = socManufacturer,
+            socModel = socModel,
+            hardware = Build.HARDWARE,
+            smallestScreenWidthDp = smallestWidthDp,
+            hasTabletFeature = hasTabletFeature,
+        )
+    }
+
+    private suspend fun getOrCreateSession(
+        host: GatewayHostProfile,
+        forceRefresh: Boolean = false,
+    ): ActiveKirikaSession? {
+        val origin = host.webUiBaseUrl ?: return null
+        val identity = host.pairedIdentity ?: return null
+        val privKeyRaw = vault.readBytes(identity.vaultPrivateKeyId) ?: return null
+        val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
+        val nowSecs = System.currentTimeMillis() / 1000L
+        if (!forceRefresh) {
+            val existing = activeSessions[host.id]
+            if (existing != null &&
+                nowSecs + existing.clockOffsetSecs < existing.expiresUnixSecs - 15L
+            ) {
+                return existing
+            }
+        } else {
+            activeSessions.remove(host.id)
+        }
+        return rpcClient.performHandshake(
+            hostOrigin = origin,
+            pinnedFp = pinnedFp,
+            identity = identity,
+            privateKeyRaw32 = privKeyRaw,
+        ).also { activeSessions[host.id] = it }
+    }
+
+    private fun clearCachedRelayCredentialsForHost(hostId: String) {
+        vault.delete("relay-token-$hostId")
+        _state.update { current ->
+            val updatedHosts = current.hosts.map { candidate ->
+                if (candidate.id == hostId && candidate.lastRegistration != null) {
+                    candidate.copy(lastRegistration = candidate.lastRegistration.withoutCachedRelayCredentials())
+                } else {
+                    candidate
+                }
+            }
+            current.copy(hosts = updatedHosts)
+        }
+        persistCurrentState()
+    }
+
+    private fun stopGatewaySse() {
+        sseJob?.cancel()
+        sseJob = null
+        sseHostId = null
+        _state.update { it.copy(gatewaySseConnected = false) }
+    }
+
+    private fun stopStandbyHealthPolling() {
+        standbyHealthJob?.cancel()
+        standbyHealthJob = null
+        standbyHealthHostId = null
+    }
+
+    private fun stopGatewayLifecycleLoops() {
+        stopGatewaySse()
+        stopStandbyHealthPolling()
+    }
+
+    private fun ensureGatewaySseSubscribed(hostId: String) {
+        if (hostId in sseUnsupportedHosts) return
+        if (sseJob?.isActive == true && sseHostId == hostId) return
+
+        stopGatewaySse()
+        sseHostId = hostId
+        sseJob = scope.launch {
+            var backoffMs = 1_000L
+            var forceHandshakeNext = false
+            try {
+                while (isActive) {
+                    val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: break
+                    if (_state.value.activeHost?.id != hostId || host.pairedIdentity == null) break
+                    val origin = host.webUiBaseUrl ?: break
+                    val lifecycleNow = lifecycleMutex.withLock { lifecycleStateMachine.state }
+                    if (lifecycleNow == GatewayLifecycleState.STANDBY_PAUSED ||
+                        lifecycleNow == GatewayLifecycleState.REVOKED
+                    ) {
+                        break
+                    }
+                    if (!_state.value.isOnTargetNetwork) break
+
+                    val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
+                    val eventsPath = host.lastRegistration?.effectiveEventsPath ?: DEFAULT_COMPANION_EVENTS_PATH
+                    val session = try {
+                        getOrCreateSession(host, forceRefresh = forceHandshakeNext)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
+                    }
+                    forceHandshakeNext = false
+
+                    if (session == null) {
+                        _state.update { it.copy(gatewaySseConnected = false) }
+                        delay(backoffMs)
+                        backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)
+                        continue
+                    }
+
+                    val streamResult = try {
+                        rpcClient.streamCompanionEvents(
+                            hostOrigin = origin,
+                            pinnedFp = pinnedFp,
+                            session = session,
+                            eventsPath = eventsPath,
+                            onConnected = {
+                                backoffMs = 1_000L
+                                lifecycleMutex.withLock { lifecycleStateMachine.onSseConnected() }
+                                _state.update {
+                                    it.copy(
+                                        gatewaySseConnected = true,
+                                        gatewayLifecycleState = lifecycleStateMachine.state,
+                                    )
+                                }
+                            },
+                            onEvent = { event ->
+                                handleGatewaySseEvent(hostId, event)
+                            },
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        CompanionSseStreamResult.Ended
+                    }
+
+                    _state.update { it.copy(gatewaySseConnected = false) }
+
+                    val afterState = lifecycleMutex.withLock { lifecycleStateMachine.state }
+                    if (afterState == GatewayLifecycleState.STANDBY_PAUSED ||
+                        afterState == GatewayLifecycleState.REVOKED
+                    ) {
+                        break
+                    }
+
+                    when (streamResult) {
+                        CompanionSseStreamResult.Unauthorized -> {
+                            activeSessions.remove(hostId)
+                            forceHandshakeNext = true
+                            delay(250L)
+                        }
+                        CompanionSseStreamResult.Unimplemented -> {
+                            sseUnsupportedHosts.add(hostId)
+                            break
+                        }
+                        CompanionSseStreamResult.Ended,
+                        is CompanionSseStreamResult.HttpError -> {
+                            delay(backoffMs)
+                            backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)
+                        }
+                    }
+                }
+            } finally {
+                if (sseHostId == hostId) {
+                    _state.update { it.copy(gatewaySseConnected = false) }
+                }
+            }
+        }
+    }
+
+    private suspend fun handleGatewaySseEvent(
+        hostId: String,
+        event: CompanionGatewaySseEvent,
+    ) {
+        val currentState = _state.value
+        val host = currentState.hosts.firstOrNull { it.id == hostId } ?: return
+        val actions = lifecycleMutex.withLock {
+            lifecycleStateMachine.onSseEvent(
+                event = event,
+                userWantsProxyEnabled = currentState.userWantsProxyEnabled,
+                isOnHomeWifi = currentState.isOnWifi && host.matchesWifiSsid(currentState.currentSsid),
+            )
+        }
+        syncLifecycleUiState()
+        if (actions.isNotEmpty()) {
+            // Execute lifecycle actions on an independent scope job so cancelling sseJob
+            // during STANDBY_PAUSED or REVOKED never cancels in-flight proxy clearing or notices.
+            scope.launch {
+                actionExecutionMutex.withLock {
+                    executeLifecycleActions(hostId, actions)
+                }
+            }
+        }
+    }
+
+    private fun ensureStandbyHealthPolling(hostId: String) {
+        if (standbyHealthJob?.isActive == true && standbyHealthHostId == hostId) return
+        val expectReturn = lifecycleStateMachine.lastExpectReturn
+        val graceMs = lifecycleStateMachine.lastGraceMs
+        startStandbyHealthPolling(hostId = hostId, expectReturn = expectReturn, graceMs = graceMs)
+    }
+
+    private fun startStandbyHealthPolling(
+        hostId: String,
+        expectReturn: Boolean,
+        graceMs: Long,
+    ) {
+        stopStandbyHealthPolling()
+        standbyHealthHostId = hostId
+        standbyHealthJob = scope.launch {
+            // Respect the gateway's grace_ms shutdown window before the first /health probe.
+            val initialDelayMs = maxOf(graceMs + 500L, 1_500L)
+            delay(initialDelayMs)
+
+            var pollDelayMs = if (expectReturn) 2_000L else 4_000L
+            val maxDelayMs = if (expectReturn) 5_000L else 10_000L
+
+            while (isActive) {
+                val lifecycleNow = lifecycleMutex.withLock { lifecycleStateMachine.state }
+                if (lifecycleNow != GatewayLifecycleState.STANDBY_PAUSED) break
+                val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: break
+                if (_state.value.activeHost?.id != hostId || host.pairedIdentity == null) break
+
+                val resumed = probeStandbyHealthOnce(hostId)
+                if (resumed) break
+
+                delay(pollDelayMs)
+                pollDelayMs = (pollDelayMs + 1_500L).coerceAtMost(maxDelayMs)
+            }
+        }
+    }
+
+    private suspend fun probeStandbyHealthOnce(hostId: String): Boolean {
+        val lifecycleNow = lifecycleMutex.withLock { lifecycleStateMachine.state }
+        if (lifecycleNow != GatewayLifecycleState.STANDBY_PAUSED) return false
+
+        val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: return false
+        val origin = host.webUiBaseUrl ?: return false
+        if (host.pairedIdentity == null) return false
+
+        val wifi = healthProber.inspectWifiEnvironment()
+        if (!wifi.isOnWifi) return false
+        val priv = proxyController.inspectStatus(_state.value.backendPreference)
+        val resolvedSsid = resolveCurrentSsid(wifi, priv)
+        val isOnHomeWifi = host.matchesWifiSsid(resolvedSsid)
+        if (!isOnHomeWifi) return false
+
+        val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
+        val session = try {
+            getOrCreateSession(host, forceRefresh = false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } ?: return false
+
+        var outcome = rpcClient.probeGatewayHealth(
+            hostOrigin = origin,
+            pinnedFp = pinnedFp,
+            session = session,
+        )
+        if (outcome is GatewayHealthProbeOutcome.Unauthorized) {
+            // Re-handshake P-256 session using stored Keystore identity keypair — NEVER re-pair!
+            val refreshedSession = try {
+                getOrCreateSession(host, forceRefresh = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
+            } ?: return false
+            outcome = rpcClient.probeGatewayHealth(
+                hostOrigin = origin,
+                pinnedFp = pinnedFp,
+                session = refreshedSession,
+            )
+        }
+
+        return when (outcome) {
+            is GatewayHealthProbeOutcome.Online -> {
+                val actions = lifecycleMutex.withLock {
+                    lifecycleStateMachine.onHealthProbeResult(
+                        health = outcome.status,
+                        userWantsProxyEnabled = _state.value.userWantsProxyEnabled,
+                        isOnHomeWifi = isOnHomeWifi,
+                    )
+                }
+                syncLifecycleUiState()
+                if (actions.isNotEmpty()) {
+                    // Execute resume actions on an independent scope job so cancelling
+                    // standbyHealthJob never cancels SelfRegisterCompanionDevice or applyProxy.
+                    scope.launch {
+                        actionExecutionMutex.withLock {
+                            executeLifecycleActions(hostId, actions)
+                        }
+                    }
+                }
+                true
+            }
+            is GatewayHealthProbeOutcome.Offline -> {
+                _state.update {
+                    it.copy(
+                        lastProbe = HealthProbeSnapshot(
+                            reachable = false,
+                            latencyMs = null,
+                            detail = "Standby /health: ${outcome.detail}",
+                        ),
+                    )
+                }
+                false
+            }
+            GatewayHealthProbeOutcome.Unauthorized,
+            GatewayHealthProbeOutcome.Unimplemented -> false
+        }
+    }
+
+    private suspend fun executeLifecycleActions(
+        hostId: String,
+        actions: List<GatewayLifecycleAction>,
+    ) {
+        for (action in actions) {
+            when (action) {
+                GatewayLifecycleAction.ClearSystemProxy -> {
+                    val pref = _state.value.backendPreference
+                    val priv = proxyController.inspectStatus(pref)
+                    if (priv.isReady) {
+                        proxyController.clearProxy(pref)
+                    }
+                    val updatedPriv = proxyController.inspectStatus(pref)
+                    _state.update { it.copy(privilegeStatus = updatedPriv) }
+                    requestTileUpdate()
+                }
+                GatewayLifecycleAction.ClearCachedRelayState -> {
+                    clearCachedRelayCredentialsForHost(hostId)
+                }
+                GatewayLifecycleAction.DeletePairingCredentials -> {
+                    stopGatewayLifecycleLoops()
+                    val doomed = _state.value.hosts.firstOrNull { it.id == hostId }
+                    doomed?.pairedIdentity?.vaultPrivateKeyId?.let { vault.delete(it) }
+                    vault.delete("relay-token-$hostId")
+                    activeSessions.remove(hostId)
+                    sseUnsupportedHosts.remove(hostId)
+                    lastReportedIpv4ByHost.remove(hostId)
+                    lastReportedSsidByHost.remove(hostId)
+                    lastSyncAttemptByHost.remove(hostId)
+                    lastSyncedReconnectGenByHost.remove(hostId)
+                    selfHeal.reset()
+                    _state.update { current ->
+                        val updatedHosts = current.hosts.map { candidate ->
+                            if (candidate.id == hostId) {
+                                candidate.copy(pairedIdentity = null, lastRegistration = null)
+                            } else {
+                                candidate
+                            }
+                        }
+                        current.copy(
+                            hosts = updatedHosts,
+                            userWantsProxyEnabled = false,
+                            selfHealPhase = selfHeal.phase,
+                            gatewayLifecycleState = GatewayLifecycleState.REVOKED,
+                            gatewayOfflineReason = GatewayOfflineReason.REVOKED,
+                            gatewaySseConnected = false,
+                        )
+                    }
+                    persistCurrentState()
+                    stopMonitorService()
+                    requestTileUpdate()
+                }
+                GatewayLifecycleAction.ShowRevokedNotice -> {
+                    val notice = _state.value.t(L10nKey.GATEWAY_PAIRING_REVOKED_NOTICE)
+                    _state.update { it.copy(lastError = notice) }
+                    showToast(notice)
+                }
+                is GatewayLifecycleAction.EnterStandbyAndProbeHealth -> {
+                    stopGatewaySse()
+                    _state.update {
+                        it.copy(
+                            gatewayLifecycleState = GatewayLifecycleState.STANDBY_PAUSED,
+                            gatewayOfflineReason = action.reason,
+                            gatewaySseConnected = false,
+                        )
+                    }
+                    requestTileUpdate()
+                    startStandbyHealthPolling(
+                        hostId = hostId,
+                        expectReturn = action.expectReturn,
+                        graceMs = action.graceMs,
+                    )
+                }
+                is GatewayLifecycleAction.RefreshRegistrationAndResume -> {
+                    stopStandbyHealthPolling()
+                    val synced = syncCompanionRegistration(
+                        silent = true,
+                        expectedHostId = hostId,
+                        waitForLock = true,
+                    )
+                    if (!synced) {
+                        val fallbackActions = lifecycleMutex.withLock {
+                            lifecycleStateMachine.onResumeRefreshFailed()
+                        }
+                        syncLifecycleUiState()
+                        executeLifecycleActions(hostId, fallbackActions)
+                        return
+                    }
+
+                    val pref = _state.value.backendPreference
+                    val wifi = healthProber.inspectWifiEnvironment()
+                    val priv = proxyController.inspectStatus(pref)
+                    val resolvedSsid = resolveCurrentSsid(wifi, priv)
+                    val latestHost = _state.value.hosts.firstOrNull { it.id == hostId }
+                    val stillOnHomeWifi = latestHost != null &&
+                        wifi.isOnWifi &&
+                        latestHost.matchesWifiSsid(resolvedSsid)
+
+                    if (latestHost != null && _state.value.userWantsProxyEnabled && stillOnHomeWifi && priv.isReady) {
+                        val spec = ProxySpec.fromProfile(latestHost).getOrNull()
+                        if (spec != null) {
+                            val res = proxyController.applyProxy(spec, pref)
+                            if (!res.success) {
+                                _state.update { it.copy(lastError = res.errorMessage) }
+                            }
+                        }
+                    }
+
+                    selfHeal.reset()
+                    val finalPriv = proxyController.inspectStatus(pref)
+                    _state.update {
+                        it.copy(
+                            isOnWifi = wifi.isOnWifi,
+                            currentSsid = resolvedSsid,
+                            privilegeStatus = finalPriv,
+                            selfHealPhase = SelfHealStateMachine.Phase.HEALTHY,
+                            gatewayLifecycleState = GatewayLifecycleState.CONNECTED,
+                            gatewayOfflineReason = null,
+                        )
+                    }
+                    if (stillOnHomeWifi && latestHost?.pairedIdentity != null) {
+                        ensureGatewaySseSubscribed(hostId)
+                    }
+                    requestTileUpdate()
+                }
+            }
+        }
+    }
+
+    private suspend fun syncLifecycleUiState() {
+        val (lifeState, reason) = lifecycleMutex.withLock {
+            lifecycleStateMachine.state to lifecycleStateMachine.lastOfflineReason
+        }
+        _state.update {
+            it.copy(
+                gatewayLifecycleState = lifeState,
+                gatewayOfflineReason = reason,
+            )
         }
     }
 

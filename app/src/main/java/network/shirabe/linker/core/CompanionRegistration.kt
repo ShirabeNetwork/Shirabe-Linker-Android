@@ -61,7 +61,12 @@ data class RegisteredDeviceSnapshot(
     val updatedUnixSecs: Long,
     val masqueAvailable: Boolean,
     val relayTokenExpiresUnixSecs: Long? = null,
+    val eventsPath: String? = null,
 ) {
+    /** Relative LAN HTTPS SSE path (defaults to `/api/v1/companion/events`). */
+    val effectiveEventsPath: String
+        get() = sanitizeCompanionEventsPath(eventsPath)
+
     /**
      * Returns `true` when the short-lived relay bearer token is within [relayTokenLeadSeconds]
      * of expiry, or when registration metadata is older than [fallbackRegistrationAgeSeconds].
@@ -77,6 +82,12 @@ data class RegisteredDeviceSnapshot(
         }
         return kotlin.math.abs(nowUnixSecs - updatedUnixSecs) > fallbackRegistrationAgeSeconds
     }
+
+    /** Returns a copy with cached relay availability & token expiry cleared. */
+    fun withoutCachedRelayCredentials(): RegisteredDeviceSnapshot = copy(
+        masqueAvailable = false,
+        relayTokenExpiresUnixSecs = null,
+    )
 }
 
 /** Request payload for Connect-JSON `POST /kirika.control.v1.NetworkService/SelfRegisterCompanionDevice`. */
@@ -90,6 +101,11 @@ data class SelfRegisterCompanionDeviceRequestDto(
     val reportedLanIpv4: String,
     val wantsDhcpRegistration: Boolean = true,
     val requestRelayBootstrap: Boolean = true,
+    val deviceKind: String? = null,
+    val modelIdentifier: String? = null,
+    val osName: String? = null,
+    val cpuArch: String? = null,
+    val chipName: String? = null,
 )
 
 /** Companion relay bootstrap configuration returned by Kirika Core during self-registration. */
@@ -121,9 +137,15 @@ data class SelfRegisterCompanionDeviceResponseDto(
     @Serializable(with = FlexibleProtoInt64Serializer::class)
     val updatedUnixSecs: Long? = null,
     val relayBootstrap: CompanionRelayBootstrapDto? = null,
+    val eventsPath: String? = null,
 ) {
+    /** Relative LAN HTTPS SSE path (defaults to `/api/v1/companion/events`). */
+    val effectiveEventsPath: String
+        get() = sanitizeCompanionEventsPath(eventsPath)
+
     fun toSnapshot(): RegisteredDeviceSnapshot {
-        val exp = relayBootstrap?.relayTokenExpiresUnixSecs
+        val masqueOn = relayBootstrap?.masqueAvailable ?: false
+        val exp = if (masqueOn) relayBootstrap?.relayTokenExpiresUnixSecs else null
         return RegisteredDeviceSnapshot(
             deviceId = deviceId.orEmpty(),
             observedPeerIp = observedPeerIp.orEmpty(),
@@ -131,8 +153,24 @@ data class SelfRegisterCompanionDeviceResponseDto(
             registeredInDevices = registeredInDevices ?: false,
             managedInDhcp = managedInDhcp ?: false,
             updatedUnixSecs = updatedUnixSecs ?: 0L,
-            masqueAvailable = relayBootstrap?.masqueAvailable ?: false,
+            masqueAvailable = masqueOn,
             relayTokenExpiresUnixSecs = exp?.takeIf { it > 0L },
+            eventsPath = sanitizeOptionalEventsPath(eventsPath),
         )
     }
 }
+
+/** Validates an optional relative SSE events path from Core, returning `null` if invalid/blank. */
+fun sanitizeOptionalEventsPath(raw: String?): String? {
+    val trimmed = raw?.trim() ?: return null
+    if (trimmed.isEmpty() || !trimmed.startsWith('/')) return null
+    if (trimmed.contains("://") || trimmed.contains('?') || trimmed.contains('#') || trimmed.contains("..")) {
+        return null
+    }
+    if (trimmed.any { it.isWhitespace() || Character.isISOControl(it) }) return null
+    return trimmed
+}
+
+/** Resolves the sanitized relative SSE events path, defaulting to [DEFAULT_COMPANION_EVENTS_PATH]. */
+fun sanitizeCompanionEventsPath(raw: String?): String =
+    sanitizeOptionalEventsPath(raw) ?: DEFAULT_COMPANION_EVENTS_PATH

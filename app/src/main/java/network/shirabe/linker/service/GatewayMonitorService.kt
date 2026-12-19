@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import network.shirabe.linker.MainActivity
 import network.shirabe.linker.R
 import network.shirabe.linker.ShirabeLinkerApp
+import network.shirabe.linker.core.GatewayLifecycleState
 import network.shirabe.linker.core.L10nKey
 import network.shirabe.linker.core.SelfHealStateMachine
 
@@ -196,6 +197,8 @@ class GatewayMonitorService : Service() {
 
         val host = state.activeHost
         val contentText = when {
+            state.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED ->
+                state.t(L10nKey.STATUS_GATEWAY_PAUSED)
             state.selfHealPhase == SelfHealStateMachine.Phase.AUTO_PAUSED ->
                 state.t(L10nKey.STATUS_AUTO_PAUSED)
             state.privilegeStatus.isGlobalProxyActive && host != null ->

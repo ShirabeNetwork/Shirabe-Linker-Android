@@ -116,4 +116,65 @@ class WifiDiscoveryParserTest {
         assertEquals(listOf("cmd", "wifi", "status"), ProxySpec.shizukuWifiStatusArgs())
         assertEquals(listOf("cmd", "wifi", "list-scan-results"), ProxySpec.shizukuWifiScanResultsArgs())
     }
+
+    @Test
+    fun sameLanResolverPrefersActiveConnectedSsidOverStrongerScanResultsWhenQrOmitsSsid() {
+        val nearbyScans = listOf(
+            DiscoveredWifiNetwork(ssid = "NeighborStrongest", rssiDbm = -30, isConnected = false),
+            DiscoveredWifiNetwork(ssid = "CafeFreeWifi", rssiDbm = -40, isConnected = false),
+            DiscoveredWifiNetwork(ssid = "MyHomeLan-5G", rssiDbm = -58, isConnected = true),
+        )
+
+        // 1. QR omits &ssid= -> immediately selects currently connected active Wi-Fi, NO picker popup.
+        val autoDetected = HomeWifiSsidResolver.resolveAfterPairing(
+            qrSuggestedSsid = null,
+            existingTargetSsids = emptyList(),
+            activeConnectedSsid = "MyHomeLan-5G",
+            scannedNetworks = nearbyScans,
+        )
+        assertEquals(listOf("MyHomeLan-5G"), autoDetected.resolvedSsids)
+        assertEquals("MyHomeLan-5G", autoDetected.autoSelectedSsid)
+        assertEquals(HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI, autoDetected.source)
+        assertFalse(autoDetected.shouldShowPicker)
+
+        // 2. QR omits &ssid= and active SSID is unknown/hidden -> NEVER picks arbitrary scan results!
+        val nonConnectedScansOnly = listOf(
+            DiscoveredWifiNetwork(ssid = "NeighborStrongest", rssiDbm = -30, isConnected = false),
+            DiscoveredWifiNetwork(ssid = "GuestHotelWiFi", rssiDbm = -35, isConnected = false),
+        )
+        val unknownActive = HomeWifiSsidResolver.resolveAfterPairing(
+            qrSuggestedSsid = null,
+            existingTargetSsids = emptyList(),
+            activeConnectedSsid = "<unknown ssid>",
+            scannedNetworks = nonConnectedScansOnly,
+        )
+        assertTrue(unknownActive.resolvedSsids.isEmpty())
+        assertNull(unknownActive.autoSelectedSsid)
+        assertEquals(HomeSsidResolutionSource.NEEDS_MANUAL_PICKER, unknownActive.source)
+        assertTrue(unknownActive.shouldShowPicker)
+
+        // 3. Explicit QR &ssid= takes priority when present.
+        val fromQr = HomeWifiSsidResolver.resolveAfterPairing(
+            qrSuggestedSsid = "VerifiedMacWifi",
+            existingTargetSsids = emptyList(),
+            activeConnectedSsid = "OtherWifi",
+            scannedNetworks = nearbyScans,
+        )
+        assertEquals(listOf("VerifiedMacWifi"), fromQr.resolvedSsids)
+        assertEquals("VerifiedMacWifi", fromQr.autoSelectedSsid)
+        assertEquals(HomeSsidResolutionSource.QR_SUGGESTED, fromQr.source)
+        assertFalse(fromQr.shouldShowPicker)
+
+        // 4. Existing profile target SSIDs are preserved without showing picker when QR omits &ssid=.
+        val existingProfile = HomeWifiSsidResolver.resolveAfterPairing(
+            qrSuggestedSsid = null,
+            existingTargetSsids = listOf("ExistingHome-5G"),
+            activeConnectedSsid = "OtherWifi",
+            scannedNetworks = nearbyScans,
+        )
+        assertEquals(listOf("ExistingHome-5G"), existingProfile.resolvedSsids)
+        assertNull(existingProfile.autoSelectedSsid)
+        assertEquals(HomeSsidResolutionSource.EXISTING_PROFILE, existingProfile.source)
+        assertFalse(existingProfile.shouldShowPicker)
+    }
 }

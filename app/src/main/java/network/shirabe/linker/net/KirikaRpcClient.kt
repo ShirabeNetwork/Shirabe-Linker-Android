@@ -1,20 +1,32 @@
 package network.shirabe.linker.net
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import network.shirabe.linker.core.CompanionGatewaySseEvent
+import network.shirabe.linker.core.CompanionSseParser
+import network.shirabe.linker.core.DEFAULT_COMPANION_EVENTS_PATH
+import network.shirabe.linker.core.DEFAULT_GATEWAY_HEALTH_PATH
+import network.shirabe.linker.core.GatewayHealthParser
+import network.shirabe.linker.core.GatewayHealthStatus
 import network.shirabe.linker.core.KirikaCrypto
 import network.shirabe.linker.core.PairedCompanionIdentity
 import network.shirabe.linker.core.ParsedKirikaPairingFragment
 import network.shirabe.linker.core.SelfRegisterCompanionDeviceRequestDto
 import network.shirabe.linker.core.SelfRegisterCompanionDeviceResponseDto
+import network.shirabe.linker.core.sanitizeCompanionEventsPath
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
 
 sealed class KirikaRpcException(message: String) : Exception(message) {
     class InvalidEndpoint : KirikaRpcException("Invalid Mac Gateway URL.")
@@ -96,14 +108,32 @@ sealed class PairingPollStatus {
     data object Rejected : PairingPollStatus()
 }
 
+/** Outcome of a signed `GET /health` probe during Standby / Gateway Paused recovery. */
+sealed class GatewayHealthProbeOutcome {
+    data class Online(val status: GatewayHealthStatus) : GatewayHealthProbeOutcome()
+    data class Offline(val detail: String) : GatewayHealthProbeOutcome()
+    data object Unauthorized : GatewayHealthProbeOutcome()
+    data object Unimplemented : GatewayHealthProbeOutcome()
+}
+
+/** Terminal reason why a `GET /api/v1/companion/events` SSE stream ended. */
+sealed class CompanionSseStreamResult {
+    data object Ended : CompanionSseStreamResult()
+    data object Unauthorized : CompanionSseStreamResult()
+    data object Unimplemented : CompanionSseStreamResult()
+    data class HttpError(val code: Int, val detail: String) : CompanionSseStreamResult()
+}
+
 /**
  * Native Connect-JSON client for Kirika Core (`AccessService` 3-step pairing & signed ECDH
- * handshake + `NetworkService/SelfRegisterCompanionDevice`), wire-identical to iOS `KirikaRpcClient`.
+ * handshake + `NetworkService/SelfRegisterCompanionDevice` + bidirectional Gateway Lifecycle
+ * SSE & signed `/health`), wire-identical to iOS `KirikaRpcClient`.
  */
 class KirikaRpcClient(
     private val clientFactory: (pinnedFp: String?) -> OkHttpClient = { fp ->
         PinnedGatewayTrustManager.buildHttpClient(fp)
     },
+    private val sseReadTimeoutSeconds: Long = DEFAULT_SSE_READ_TIMEOUT_SECONDS,
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -422,6 +452,122 @@ class KirikaRpcClient(
         decodeJson(raw)
     }
 
+    // MARK: - Bidirectional Gateway Lifecycle SSE & Signed Health Probe
+
+    /**
+     * Probes signed `GET /health` using the active P-256 session (`kirika-req-v1` over `GET`,
+     * empty query/Content-Type/timeout/body, NO MASQUE bearer token) and the exact same TLS pin.
+     */
+    suspend fun probeGatewayHealth(
+        hostOrigin: String,
+        pinnedFp: String?,
+        session: ActiveKirikaSession,
+        healthPath: String = DEFAULT_GATEWAY_HEALTH_PATH,
+    ): GatewayHealthProbeOutcome = withContext(Dispatchers.IO) {
+        val canonicalPath = sanitizeCompanionEventsPath(healthPath)
+        val req = buildSignedGetRequest(
+            origin = hostOrigin,
+            session = session,
+            path = canonicalPath,
+            acceptHeader = "application/json",
+        )
+        val client = clientFactory(pinnedFp)
+        val call = client.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
+        try {
+            call.execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                when {
+                    resp.code == 401 -> GatewayHealthProbeOutcome.Unauthorized
+                    resp.code == 404 || resp.code == 501 -> GatewayHealthProbeOutcome.Unimplemented
+                    resp.isSuccessful -> {
+                        val parsed = GatewayHealthParser.parseHttp200Body(text)
+                        if (parsed.online) {
+                            GatewayHealthProbeOutcome.Online(parsed)
+                        } else {
+                            GatewayHealthProbeOutcome.Offline("Gateway reports offline")
+                        }
+                    }
+                    else -> GatewayHealthProbeOutcome.Offline("HTTP ${resp.code}: ${text.take(140)}")
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Health probe cancelled", e)
+            }
+            GatewayHealthProbeOutcome.Offline(e.message?.take(140) ?: e.javaClass.simpleName)
+        } finally {
+            cancelHandle?.dispose()
+        }
+    }
+
+    /**
+     * Subscribes to signed `GET /api/v1/companion/events` (or [eventsPath]) using `kirika-req-v1`
+     * over `GET` (empty query/Content-Type/timeout/body, NO MASQUE bearer token) and the exact
+     * same TLS pin. Dispatches parsed SSE events to [onEvent] until the stream closes or is
+     * cancelled. Cleanly ignores `: keepalive` comments every 10s.
+     */
+    suspend fun streamCompanionEvents(
+        hostOrigin: String,
+        pinnedFp: String?,
+        session: ActiveKirikaSession,
+        eventsPath: String = DEFAULT_COMPANION_EVENTS_PATH,
+        onConnected: suspend () -> Unit = {},
+        onEvent: suspend (CompanionGatewaySseEvent) -> Unit,
+    ): CompanionSseStreamResult = withContext(Dispatchers.IO) {
+        val canonicalPath = sanitizeCompanionEventsPath(eventsPath)
+        val req = buildSignedGetRequest(
+            origin = hostOrigin,
+            session = session,
+            path = canonicalPath,
+            acceptHeader = "text/event-stream",
+            cacheControlHeader = "no-cache",
+        )
+        val sseClient = clientFactory(pinnedFp)
+            .newBuilder()
+            .readTimeout(sseReadTimeoutSeconds, TimeUnit.SECONDS)
+            .callTimeout(0L, TimeUnit.MILLISECONDS)
+            .build()
+        val call = sseClient.newCall(req)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
+        try {
+            call.execute().use { resp ->
+                when {
+                    resp.code == 401 -> return@withContext CompanionSseStreamResult.Unauthorized
+                    resp.code == 404 || resp.code == 501 -> return@withContext CompanionSseStreamResult.Unimplemented
+                    !resp.isSuccessful -> {
+                        val snippet = runCatching { resp.body?.string().orEmpty().take(240) }.getOrDefault("")
+                        return@withContext CompanionSseStreamResult.HttpError(resp.code, snippet)
+                    }
+                }
+
+                onConnected()
+                val source = resp.body?.source() ?: return@withContext CompanionSseStreamResult.Ended
+                val parser = CompanionSseParser()
+                while (currentCoroutineContext().isActive) {
+                    val line = source.readUtf8Line() ?: break
+                    val event = parser.feedLine(line)
+                    if (event != null) {
+                        onEvent(event)
+                    }
+                }
+                CompanionSseStreamResult.Ended
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("SSE stream cancelled", e)
+            }
+            throw e
+        } finally {
+            cancelHandle?.dispose()
+            call.cancel()
+        }
+    }
+
     // MARK: - Gateway CA Certificate Download
 
     suspend fun downloadCertificateBytes(url: String, pinnedFp: String?): ByteArray =
@@ -501,6 +647,39 @@ class KirikaRpcClient(
         return executeJson(req, pinnedFp)
     }
 
+    private fun buildSignedGetRequest(
+        origin: String,
+        session: ActiveKirikaSession,
+        path: String,
+        acceptHeader: String,
+        cacheControlHeader: String? = null,
+    ): Request {
+        val nowSecs = (System.currentTimeMillis() / 1000L) + session.clockOffsetSecs
+        val ts = nowSecs.coerceAtLeast(0L).toString()
+        val nonceHex = KirikaCrypto.hexEncode(KirikaCrypto.randomBytes(16))
+        val authHeader = KirikaCrypto.formatSignedGetAuthorizationHeader(
+            sessionHmacKey32 = session.sessionHmacKey32,
+            sidHexLower = session.sessionIdHex,
+            canonicalRoutedPath = path,
+            tsAsciiDecimal = ts,
+            nonceHexLower = nonceHex,
+        )
+        return try {
+            val builder = Request.Builder()
+                .url(origin.trimEnd('/') + path)
+                .header("Connect-Protocol-Version", "1")
+                .header("Authorization", authHeader)
+                .header("Accept", acceptHeader)
+                .get()
+            if (cacheControlHeader != null) {
+                builder.header("Cache-Control", cacheControlHeader)
+            }
+            builder.build()
+        } catch (_: IllegalArgumentException) {
+            throw KirikaRpcException.InvalidEndpoint()
+        }
+    }
+
     private fun executeJson(request: Request, pinnedFp: String?): String {
         val client = clientFactory(pinnedFp)
         client.newCall(request).execute().use { resp ->
@@ -527,6 +706,7 @@ class KirikaRpcClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+        const val DEFAULT_SSE_READ_TIMEOUT_SECONDS: Long = 35L
 
         fun parseProtoTier(raw: String?): Int? {
             if (raw == null) return null

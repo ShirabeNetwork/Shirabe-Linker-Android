@@ -397,6 +397,9 @@ private fun ShirabeLinkerRoot(
                         onSyncDeviceNow = {
                             uiScope.launch { coordinator.syncCompanionRegistration(silent = false) }
                         },
+                        onChangeHomeWifi = { hostId ->
+                            coordinator.openSsidPickerForHost(hostId)
+                        },
                         onOpenQrScanner = { coordinator.openQrDialog() },
                         onOpenHostEditor = { host -> editingHost = true to host },
                         onOpenWebUi = onOpenWebUi,

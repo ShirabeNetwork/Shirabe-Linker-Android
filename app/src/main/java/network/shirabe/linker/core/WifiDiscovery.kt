@@ -23,6 +23,88 @@ data class WifiDiscoveryResult(
     val errorMessage: String? = null,
 )
 
+/** How a host's Home Wi-Fi SSID was determined after QR pairing / import. */
+enum class HomeSsidResolutionSource {
+    QR_SUGGESTED,
+    EXISTING_PROFILE,
+    ACTIVE_CONNECTED_WIFI,
+    NEEDS_MANUAL_PICKER,
+}
+
+/** Deterministic output of [HomeWifiSsidResolver.resolveAfterPairing]. */
+data class HomeSsidResolution(
+    val resolvedSsids: List<String>,
+    val autoSelectedSsid: String?,
+    val source: HomeSsidResolutionSource,
+    val shouldShowPicker: Boolean,
+)
+
+/**
+ * Pure, testable Home Wi-Fi SSID resolver for Same-LAN pairing auto-detection.
+ *
+ * When a pairing QR omits `&ssid=`, Shirabe Linker assumes the Android device is on the
+ * same LAN Wi-Fi as the Mac Gateway and immediately selects the phone's currently connected
+ * active Wi-Fi SSID (never an arbitrary nearby scan result!). Only requests the manual
+ * Wi-Fi picker dialog when the active connected SSID cannot be determined.
+ */
+object HomeWifiSsidResolver {
+    fun resolveAfterPairing(
+        qrSuggestedSsid: String?,
+        existingTargetSsids: List<String>,
+        activeConnectedSsid: String?,
+        scannedNetworks: List<DiscoveredWifiNetwork> = emptyList(),
+    ): HomeSsidResolution {
+        val cleanExisting = LinkedHashSet<String>().apply {
+            for (raw in existingTargetSsids) {
+                WifiShellOutputParser.sanitizeScannedSsid(raw)?.let { add(it) }
+            }
+        }
+
+        val cleanQr = WifiShellOutputParser.sanitizeScannedSsid(qrSuggestedSsid)
+        if (cleanQr != null) {
+            cleanExisting.add(cleanQr)
+            return HomeSsidResolution(
+                resolvedSsids = cleanExisting.toList(),
+                autoSelectedSsid = cleanQr,
+                source = HomeSsidResolutionSource.QR_SUGGESTED,
+                shouldShowPicker = false,
+            )
+        }
+
+        if (cleanExisting.isNotEmpty()) {
+            return HomeSsidResolution(
+                resolvedSsids = cleanExisting.toList(),
+                autoSelectedSsid = null,
+                source = HomeSsidResolutionSource.EXISTING_PROFILE,
+                shouldShowPicker = false,
+            )
+        }
+
+        // Same-LAN auto-detection: strictly prefer the currently connected active Wi-Fi SSID,
+        // NEVER picking an arbitrary nearby scan result with isConnected == false.
+        val cleanActive = WifiShellOutputParser.sanitizeScannedSsid(activeConnectedSsid)
+            ?: scannedNetworks
+                .firstOrNull { it.isConnected }
+                ?.let { WifiShellOutputParser.sanitizeScannedSsid(it.ssid) }
+
+        if (cleanActive != null) {
+            return HomeSsidResolution(
+                resolvedSsids = listOf(cleanActive),
+                autoSelectedSsid = cleanActive,
+                source = HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI,
+                shouldShowPicker = false,
+            )
+        }
+
+        return HomeSsidResolution(
+            resolvedSsids = emptyList(),
+            autoSelectedSsid = null,
+            source = HomeSsidResolutionSource.NEEDS_MANUAL_PICKER,
+            shouldShowPicker = true,
+        )
+    }
+}
+
 /**
  * Pure, testable parser for Android `cmd wifi status` and `cmd wifi list-scan-results`
  * shell outputs (used by Path A Shizuku discovery with zero Location permission) plus

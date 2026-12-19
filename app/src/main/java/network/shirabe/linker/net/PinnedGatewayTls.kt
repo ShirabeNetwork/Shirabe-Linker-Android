@@ -96,6 +96,7 @@ class PinnedGatewayTrustManager(
         fun buildHttpClient(
             pinnedCertFingerprintHex: String?,
             timeoutSeconds: Long = 10L,
+            readTimeoutSeconds: Long = timeoutSeconds,
         ): OkHttpClient {
             val trustManager = PinnedGatewayTrustManager(pinnedCertFingerprintHex)
             val sslContext = SSLContext.getInstance("TLS").apply {
@@ -107,7 +108,7 @@ class PinnedGatewayTrustManager(
             }
             return OkHttpClient.Builder()
                 .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
-                .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
                 .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
                 .sslSocketFactory(sslContext.socketFactory, trustManager)
                 .hostnameVerifier(hostnameVerifier)

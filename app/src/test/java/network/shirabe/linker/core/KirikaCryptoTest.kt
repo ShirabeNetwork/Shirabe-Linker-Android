@@ -355,10 +355,17 @@ class KirikaCryptoTest {
                         "/kirika.control.v1.NetworkService/SelfRegisterCompanionDevice" -> {
                             val auth = request.getHeader("Authorization").orEmpty()
                             assertTrue(auth.startsWith("Kirika-HMAC-v1 sid=$sessionIdHex, "))
+                            assertEquals("LAN_DEVICE_KIND_ANDROID_PHONE", obj["deviceKind"]?.jsonPrimitive?.content)
+                            assertEquals("Pixel 9 Pro", obj["modelIdentifier"]?.jsonPrimitive?.content)
+                            assertEquals("Android", obj["osName"]?.jsonPrimitive?.content)
+                            assertEquals("15", obj["osVersion"]?.jsonPrimitive?.content)
+                            assertEquals("arm64-v8a", obj["cpuArch"]?.jsonPrimitive?.content)
+                            assertEquals("Google Tensor G4", obj["chipName"]?.jsonPrimitive?.content)
                             MockResponse().setBody(
                                 """{"deviceId":"companion:cli_android_test","observedPeerIp":"192.168.1.91",""" +
                                     """"observedPeerMac":"aa:bb:cc:dd:ee:ff","registeredInDevices":true,""" +
                                     """"managedInDhcp":true,"updatedUnixSecs":"1797600123",""" +
+                                    """"eventsPath":"/api/v1/companion/events",""" +
                                     """"relayBootstrap":{"masqueAvailable":false,"httpProxyPort":7890}}""",
                             )
                         }
@@ -391,18 +398,23 @@ class KirikaCryptoTest {
             assertNotNull(capturedTranscriptHash)
             assertArrayEquals(derivedSessionKey, session.sessionHmacKey32)
 
-            // 4. Signed SelfRegisterCompanionDevice RPC
+            // 4. Signed SelfRegisterCompanionDevice RPC with rich hardware/OS/SoC metadata
             val regResp = rpc.selfRegisterCompanionDevice(
                 hostOrigin = origin,
                 pinnedFp = null,
                 session = session,
                 request = SelfRegisterCompanionDeviceRequestDto(
-                    deviceName = "Pixel Test",
-                    deviceModel = "Pixel",
-                    osVersion = "Android 15",
+                    deviceName = "Google Pixel 9 Pro",
+                    deviceModel = "Pixel 9 Pro",
+                    osVersion = "15",
                     appVersion = "0.1.0",
                     currentSsid = "Home-5G",
                     reportedLanIpv4 = "192.168.1.91",
+                    deviceKind = LAN_DEVICE_KIND_ANDROID_PHONE,
+                    modelIdentifier = "Pixel 9 Pro",
+                    osName = "Android",
+                    cpuArch = "arm64-v8a",
+                    chipName = "Google Tensor G4",
                 ),
             )
             val snap = regResp.toSnapshot()
@@ -411,6 +423,8 @@ class KirikaCryptoTest {
             assertEquals("aa:bb:cc:dd:ee:ff", snap.observedPeerMac)
             assertTrue(snap.registeredInDevices)
             assertEquals(7890, regResp.relayBootstrap?.validHttpProxyPort)
+            assertEquals("/api/v1/companion/events", regResp.effectiveEventsPath)
+            assertEquals("/api/v1/companion/events", snap.effectiveEventsPath)
         } finally {
             server.shutdown()
         }

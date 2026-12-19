@@ -9,6 +9,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import network.shirabe.linker.ShirabeLinkerApp
+import network.shirabe.linker.core.GatewayLifecycleState
 import network.shirabe.linker.core.L10nKey
 import network.shirabe.linker.core.SelfHealStateMachine
 
@@ -56,6 +57,8 @@ class GatewayQuickTileService : TileService() {
         tile.label = s.t(L10nKey.TILE_LABEL)
         val (tileState, subtitle) = when {
             host == null -> Tile.STATE_UNAVAILABLE to s.t(L10nKey.STATUS_NOT_CONFIGURED)
+            s.userWantsProxyEnabled && s.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED ->
+                Tile.STATE_INACTIVE to s.t(L10nKey.STATUS_GATEWAY_PAUSED)
             s.userWantsProxyEnabled && s.selfHealPhase == SelfHealStateMachine.Phase.AUTO_PAUSED ->
                 Tile.STATE_INACTIVE to s.t(L10nKey.STATUS_AUTO_PAUSED)
             s.userWantsProxyEnabled && s.privilegeStatus.isGlobalProxyActive ->

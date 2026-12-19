@@ -634,6 +634,32 @@ object KirikaCrypto {
         return "${AUTH_SCHEME_PREFIX}sid=$sidHexLower, ts=$tsAsciiDecimal, nonce=$nonceHexLower, mac=${hexEncode(mac)}"
     }
 
+    /**
+     * Formats `Authorization: Kirika-HMAC-v1 ...` for signed HTTP `GET` endpoints
+     * (`/api/v1/companion/events` and `/health`): signs method `GET`, exact [canonicalRoutedPath],
+     * empty query, empty `Content-Type`, `Connect-Protocol-Version: 1`, empty timeout, and empty body.
+     */
+    @Throws(KirikaCryptoException::class)
+    fun formatSignedGetAuthorizationHeader(
+        sessionHmacKey32: ByteArray,
+        sidHexLower: String,
+        canonicalRoutedPath: String,
+        tsAsciiDecimal: String,
+        nonceHexLower: String,
+    ): String = formatAuthorizationHeader(
+        sessionHmacKey32 = sessionHmacKey32,
+        sidHexLower = sidHexLower,
+        httpMethodUpper = "GET",
+        canonicalRoutedPath = canonicalRoutedPath,
+        rawQueryBytes = ByteArray(0),
+        canonicalContentType = "",
+        connectProtocolVersion = "1",
+        effectiveTimeoutHeader = "",
+        tsAsciiDecimal = tsAsciiDecimal,
+        nonceHexLower = nonceHexLower,
+        rawBodyBytes = ByteArray(0),
+    )
+
     // MARK: - P-256 ECDSA / ECDH Helpers
 
     fun generateP256KeyPair(): P256KeyPair {
