@@ -57,7 +57,9 @@ class GatewayQuickTileService : TileService() {
         tile.label = s.t(L10nKey.TILE_LABEL)
         val (tileState, subtitle) = when {
             host == null -> Tile.STATE_UNAVAILABLE to s.t(L10nKey.STATUS_NOT_CONFIGURED)
-            s.userWantsProxyEnabled && s.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED ->
+            s.userWantsProxyEnabled && s.gatewayLifecycleState == GatewayLifecycleState.LEFT_REGISTERED_LAN ->
+                Tile.STATE_INACTIVE to s.t(L10nKey.STATUS_LEFT_REGISTERED_LAN)
+            s.userWantsProxyEnabled && s.gatewayLifecycleState.paused ->
                 Tile.STATE_INACTIVE to s.t(L10nKey.STATUS_GATEWAY_PAUSED)
             s.userWantsProxyEnabled && s.selfHealPhase == SelfHealStateMachine.Phase.AUTO_PAUSED ->
                 Tile.STATE_INACTIVE to s.t(L10nKey.STATUS_AUTO_PAUSED)

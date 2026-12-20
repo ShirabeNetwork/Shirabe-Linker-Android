@@ -193,7 +193,9 @@ private fun HeroStatusCard(
 ) {
     val p = state.palette
     val (statusTitle, statusColor) = when {
-        state.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED ->
+        state.userWantsProxyEnabled && state.gatewayLifecycleState == GatewayLifecycleState.LEFT_REGISTERED_LAN ->
+            state.t(L10nKey.STATUS_LEFT_REGISTERED_LAN) to p.statusWarn.toColor()
+        state.gatewayLifecycleState.paused ->
             state.t(L10nKey.STATUS_GATEWAY_PAUSED) to p.statusWarn.toColor()
         state.selfHealPhase == SelfHealStateMachine.Phase.AUTO_PAUSED ->
             state.t(L10nKey.STATUS_AUTO_PAUSED) to p.statusWarn.toColor()
@@ -686,7 +688,9 @@ private fun HeartbeatCard(
 ) {
     val p = state.palette
     val (phaseColor: Color, phaseText: String) = when {
-        state.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED -> {
+        state.userWantsProxyEnabled && state.gatewayLifecycleState == GatewayLifecycleState.LEFT_REGISTERED_LAN ->
+            p.statusWarn.toColor() to state.t(L10nKey.STATUS_LEFT_REGISTERED_LAN)
+        state.gatewayLifecycleState.paused -> {
             val pausedKey = when (state.gatewayOfflineReason) {
                 GatewayOfflineReason.RESTARTING -> L10nKey.GATEWAY_PAUSED_RESTARTING
                 GatewayOfflineReason.ENHANCED_MODE_DISABLED -> L10nKey.GATEWAY_PAUSED_ENHANCED_OFF

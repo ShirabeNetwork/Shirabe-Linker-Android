@@ -61,6 +61,7 @@ class ThemeIconLocalizationTest {
             L10nKey.PICK_WIFI_AUTO_DETECTED_TOAST,
             L10nKey.CHANGE_WIFI_BUTTON,
             L10nKey.STATUS_GATEWAY_PAUSED,
+            L10nKey.STATUS_LEFT_REGISTERED_LAN,
             L10nKey.GATEWAY_PAUSED_RESTARTING,
             L10nKey.GATEWAY_PAUSED_DISABLED,
             L10nKey.GATEWAY_PAUSED_ENHANCED_OFF,

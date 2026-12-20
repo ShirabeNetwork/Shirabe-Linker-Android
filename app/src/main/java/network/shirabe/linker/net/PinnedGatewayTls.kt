@@ -2,6 +2,7 @@ package network.shirabe.linker.net
 
 import android.annotation.SuppressLint
 import network.shirabe.linker.core.KirikaCrypto
+import network.shirabe.linker.core.normalizeGatewayPin
 import okhttp3.OkHttpClient
 import okhttp3.internal.tls.OkHostnameVerifier
 import java.security.KeyStore
@@ -17,12 +18,10 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
- * Certificate-pinned TLS trust manager matching iOS `PinnedGatewayTLSDelegate` 1:1.
+ * Certificate-pinned TLS trust manager for the paired gateway.
  *
- * Accepts a server certificate chain if and only if:
- * 1. The Android system trust store (including user-installed Gateway CA `.crt`) trusts it, OR
- * 2. A certificate in the presented chain matches the exact 64-hex SHA-256 DER fingerprint
- *    pinned from the user's Shirabe pairing QR code (compared in constant time).
+ * With a paired pin, require an exact DER match even for publicly trusted certificates.
+ * Only unpinned endpoints use normal system trust and hostname verification.
  */
 @SuppressLint("CustomX509TrustManager")
 class PinnedGatewayTrustManager(
@@ -30,11 +29,8 @@ class PinnedGatewayTrustManager(
     private val systemTrustManager: X509TrustManager = defaultSystemTrustManager(),
 ) : X509TrustManager {
     private val pinnedFpBytes: ByteArray? = pinnedCertFingerprintHex
-        ?.trim()
-        ?.lowercase()
-        ?.takeIf { it.length == 64 }
+        ?.let(::normalizeGatewayPin)
         ?.let { KirikaCrypto.hexDecode(it) }
-        ?.takeIf { it.size == 32 && it.any { b -> b != 0.toByte() } }
 
     override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
         systemTrustManager.checkClientTrusted(chain, authType)
@@ -44,21 +40,9 @@ class PinnedGatewayTrustManager(
         if (chain.isNullOrEmpty()) {
             throw CertificateException("Empty server certificate chain.")
         }
-        try {
-            systemTrustManager.checkServerTrusted(chain, authType)
-            return
-        } catch (systemError: CertificateException) {
-            val expected = pinnedFpBytes ?: throw systemError
-            for (cert in chain) {
-                val actual = KirikaCrypto.sha256(cert.encoded)
-                if (KirikaCrypto.constantTimeEqual(actual, expected)) {
-                    return
-                }
-            }
-            throw CertificateException(
-                "Server certificate not trusted by system CA and did not match pinned SHA-256 fingerprint.",
-                systemError,
-            )
+        val expected = pinnedFpBytes ?: return systemTrustManager.checkServerTrusted(chain, authType)
+        if (!KirikaCrypto.constantTimeEqual(KirikaCrypto.sha256(chain.first().encoded), expected)) {
+            throw CertificateException("Gateway TLS certificate did not match the paired SHA-256 pin.")
         }
     }
 
@@ -72,15 +56,8 @@ class PinnedGatewayTrustManager(
         } catch (_: Exception) {
             return false
         }
-        for (cert in certs) {
-            if (cert is X509Certificate) {
-                val actual = KirikaCrypto.sha256(cert.encoded)
-                if (KirikaCrypto.constantTimeEqual(actual, expected)) {
-                    return true
-                }
-            }
-        }
-        return false
+        val leaf = certs.firstOrNull() as? X509Certificate ?: return false
+        return KirikaCrypto.constantTimeEqual(KirikaCrypto.sha256(leaf.encoded), expected)
     }
 
     companion object {

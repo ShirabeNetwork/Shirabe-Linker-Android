@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
@@ -28,6 +29,8 @@ data class WifiEnvironmentSnapshot(
     val isOnWifi: Boolean,
     val ssid: String?,
     val localIpv4: String,
+    val prefixLength: Int? = null,
+    val network: Network? = null,
 )
 
 /**
@@ -44,6 +47,7 @@ class GatewayHealthProber(context: Context) {
         host: String,
         port: Int,
         timeoutMs: Int = 3_000,
+        network: Network? = null,
     ): HealthProbeSnapshot = withContext(Dispatchers.IO) {
         val cleanHost = host.trim()
         if (cleanHost.isEmpty() || port !in 1..65535) {
@@ -56,7 +60,9 @@ class GatewayHealthProber(context: Context) {
         val startNs = System.nanoTime()
         val socket = Socket()
         try {
-            socket.connect(InetSocketAddress(cleanHost, port), timeoutMs)
+            network?.bindSocket(socket)
+            val address = network?.getByName(cleanHost) ?: InetAddress.getByName(cleanHost)
+            socket.connect(InetSocketAddress(address, port), timeoutMs)
             val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
             HealthProbeSnapshot(
                 reachable = true,
@@ -87,7 +93,7 @@ class GatewayHealthProber(context: Context) {
             null
         }
         val localIp = if (isOnWifi) {
-            extractWifiIpv4(linkProps).ifEmpty { currentWifiIpv4() }
+            extractWifiIpv4(linkProps)
         } else {
             ""
         }
@@ -96,6 +102,8 @@ class GatewayHealthProber(context: Context) {
             isOnWifi = isOnWifi,
             ssid = ssid,
             localIpv4 = localIp,
+            prefixLength = linkProps?.linkAddresses?.firstOrNull { it.address.hostAddress == localIp }?.prefixLength,
+            network = activeNetwork.takeIf { isOnWifi },
         )
     }
 
