@@ -477,6 +477,8 @@ private fun ShirabeLinkerRoot(
                 }
             },
             onCancelPairing = { coordinator.cancelPendingPairing() },
+            onScanNewQr = { coordinator.switchToQrScannerForNewPairing() },
+            onDismissPairingError = { coordinator.dismissPairingError() },
             onCopyText = onCopyToClipboard,
             onDismiss = { coordinator.closeQrDialog() },
         )

@@ -55,6 +55,7 @@ import network.shirabe.linker.core.GatewayLifecycleState
 import network.shirabe.linker.core.GatewayOfflineReason
 import network.shirabe.linker.core.L10nKey
 import network.shirabe.linker.core.PacScriptGenerator
+import network.shirabe.linker.core.PairingErrorClassifier
 import network.shirabe.linker.core.ProxySpec
 import network.shirabe.linker.core.SelfHealStateMachine
 import network.shirabe.linker.proxy.ActivePrivilegeBackend
@@ -90,7 +91,9 @@ fun GatewayScreen(
     ) {
         if (state.lastError != null) {
             item(key = "error") {
+                val errorKind = PairingErrorClassifier.classify(rawMessage = state.lastError)
                 ShirabeErrorBanner(
+                    summary = errorKind.localizedExplanationKey?.let(state::t),
                     message = state.lastError,
                     copyLabel = state.t(L10nKey.COPY_RAW_ERROR),
                     palette = p,

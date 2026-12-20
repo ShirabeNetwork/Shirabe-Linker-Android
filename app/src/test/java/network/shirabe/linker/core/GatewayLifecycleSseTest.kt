@@ -418,7 +418,7 @@ class GatewayLifecycleSseTest {
 
             // 2. Signed GET /health: 401 -> Unauthorized (triggers P-256 re-handshake), online:false -> Offline, online:true -> Online
             assertEquals(
-                GatewayHealthProbeOutcome.Unauthorized,
+                GatewayHealthProbeOutcome.Unauthorized(),
                 rpc.probeGatewayHealth(origin, null, session),
             )
             assertTrue(

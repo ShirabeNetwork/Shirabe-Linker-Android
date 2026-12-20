@@ -30,6 +30,7 @@ import network.shirabe.linker.core.CompanionHeartbeatPolicy
 import network.shirabe.linker.core.CompanionHeartbeatTrigger
 import network.shirabe.linker.core.CompanionLocale
 import network.shirabe.linker.core.CompanionQRPayload
+import network.shirabe.linker.core.CompanionRateLimitPolicy
 import network.shirabe.linker.core.DEFAULT_COMPANION_EVENTS_PATH
 import network.shirabe.linker.core.DeviceMetadataClassifier
 import network.shirabe.linker.core.GatewayHostProfile
@@ -49,6 +50,7 @@ import network.shirabe.linker.core.ProxyBackendPreference
 import network.shirabe.linker.core.ProxySpec
 import network.shirabe.linker.core.SelfHealStateMachine
 import network.shirabe.linker.core.SelfRegisterCompanionDeviceRequestDto
+import network.shirabe.linker.core.SelfRegisterCompanionDeviceResponseDto
 import network.shirabe.linker.core.ShirabePalette
 import network.shirabe.linker.core.ShirabeThemeScheme
 import network.shirabe.linker.core.WifiDiscoveryResult
@@ -100,6 +102,9 @@ data class GatewayUiState(
     val isSyncingDevice: Boolean = false,
     val isStartingPairing: Boolean = false,
     val pendingPairingSas: String? = null,
+    val pairingError: String? = null,
+    val pendingPairingUrl: String? = null,
+    val isDeepLinkPairingMode: Boolean = false,
     val showQrPairingDialog: Boolean = false,
     val pendingSsidPickerHostId: String? = null,
     val isScanningWifi: Boolean = false,
@@ -153,8 +158,21 @@ class GatewayCoordinator(
     private val lastSyncAttemptByHost = ConcurrentHashMap<String, Long>()
     private val lastSyncedReconnectGenByHost = ConcurrentHashMap<String, Long>()
     private val wifiReconnectGeneration = AtomicLong(0L)
+    private val pairingRunCounter = AtomicLong(0L)
+    private val standbyRateLimitedUntilMs = AtomicLong(0L)
     private val hasInspectedWifiOnce = AtomicBoolean(false)
     private val monitorServiceRunning = AtomicBoolean(false)
+
+    /**
+     * `true` while interactive pairing (or the QR / deep-link pairing dialog) is active.
+     * Pauses background SSE, standby `/health` probes, and periodic heartbeat traffic so
+     * stale identities never trigger `401`/`429` collisions against the gateway during pairing.
+     */
+    private val isPairingTrafficPaused: Boolean
+        get() {
+            val s = _state.value
+            return s.isStartingPairing || s.pendingPairingSas != null || s.showQrPairingDialog
+        }
 
     val isMonitorServiceActive: Boolean
         get() = monitorServiceRunning.get()
@@ -418,6 +436,9 @@ class GatewayCoordinator(
         observedIpv4Hint: String? = null,
     ) = withContext(Dispatchers.IO) {
         reconcileMutex.withLock {
+            if (isPairingTrafficPaused) {
+                return@withLock
+            }
             val previousIsOnWifi = _state.value.isOnWifi
             val wasInitialized = hasInspectedWifiOnce.getAndSet(true)
             val wifi = healthProber.inspectWifiEnvironment()
@@ -489,7 +510,9 @@ class GatewayCoordinator(
                 val updatedPriv = proxyController.inspectStatus(currentState.backendPreference)
                 _state.update { it.copy(privilegeStatus = updatedPriv) }
                 ensureStandbyHealthPolling(host.id)
-                scope.launch { probeStandbyHealthOnce(host.id) }
+                if (System.currentTimeMillis() >= standbyRateLimitedUntilMs.get()) {
+                    scope.launch { probeStandbyHealthOnce(host.id) }
+                }
                 requestTileUpdate()
                 return@withLock
             }
@@ -658,11 +681,47 @@ class GatewayCoordinator(
     }
 
     fun openQrDialog() {
-        _state.update { it.copy(showQrPairingDialog = true) }
+        stopGatewayLifecycleLoops()
+        _state.update {
+            it.copy(
+                showQrPairingDialog = true,
+                isDeepLinkPairingMode = false,
+                pendingPairingUrl = null,
+                pairingError = null,
+            )
+        }
+    }
+
+    fun switchToQrScannerForNewPairing() {
+        cancelPendingPairing()
+        stopGatewayLifecycleLoops()
+        _state.update {
+            it.copy(
+                showQrPairingDialog = true,
+                isDeepLinkPairingMode = false,
+                pendingPairingUrl = null,
+                pairingError = null,
+                lastError = null,
+            )
+        }
+    }
+
+    fun dismissPairingError() {
+        _state.update { it.copy(pairingError = null) }
     }
 
     fun closeQrDialog() {
-        _state.update { it.copy(showQrPairingDialog = false) }
+        _state.update {
+            it.copy(
+                showQrPairingDialog = false,
+                isDeepLinkPairingMode = false,
+                pendingPairingUrl = null,
+                pairingError = null,
+            )
+        }
+        if (!isPairingTrafficPaused && _state.value.activeHost != null) {
+            scope.launch { refreshEnvironmentAndProbe() }
+        }
     }
 
     fun handleIncomingDeepLink(raw: String) {
@@ -673,9 +732,25 @@ class GatewayCoordinator(
         }
         when (parsed.sourceKind) {
             is CompanionQRPayload.SourceKind.ShirabePairingLink -> {
-                _state.update { it.copy(showQrPairingDialog = true, lastError = null) }
+                stopGatewayLifecycleLoops()
+                _state.update {
+                    it.copy(
+                        showQrPairingDialog = true,
+                        isDeepLinkPairingMode = true,
+                        pendingPairingUrl = raw,
+                        pairingError = null,
+                        lastError = null,
+                    )
+                }
                 startNativePairing(raw) {
-                    _state.update { it.copy(showQrPairingDialog = false) }
+                    _state.update {
+                        it.copy(
+                            showQrPairingDialog = false,
+                            isDeepLinkPairingMode = false,
+                            pendingPairingUrl = null,
+                            pairingError = null,
+                        )
+                    }
                 }
             }
             CompanionQRPayload.SourceKind.CompanionBootstrap,
@@ -838,14 +913,30 @@ class GatewayCoordinator(
     // MARK: - Native 3-Step Kirika Pairing & Auto-Registration
 
     fun cancelPendingPairing() {
+        pairingRunCounter.incrementAndGet()
         pairingJob?.cancel()
         pairingJob = null
-        _state.update { it.copy(isStartingPairing = false, pendingPairingSas = null) }
+        _state.update {
+            it.copy(
+                isStartingPairing = false,
+                pendingPairingSas = null,
+                pairingError = null,
+            )
+        }
     }
 
     fun startNativePairing(rawUrl: String, onCompleted: () -> Unit) {
         cancelPendingPairing()
-        _state.update { it.copy(isStartingPairing = true, lastError = null) }
+        val runId = pairingRunCounter.incrementAndGet()
+        stopGatewayLifecycleLoops()
+        _state.update {
+            it.copy(
+                isStartingPairing = true,
+                pendingPairingUrl = rawUrl,
+                pairingError = null,
+                lastError = null,
+            )
+        }
 
         pairingJob = scope.launch {
             try {
@@ -855,6 +946,7 @@ class GatewayCoordinator(
                     fragment = fragment,
                     displayName = "$deviceLabel (Shirabe Linker Android)",
                 )
+                if (pairingRunCounter.get() != runId) return@launch
                 _state.update {
                     it.copy(
                         isStartingPairing = false,
@@ -868,17 +960,20 @@ class GatewayCoordinator(
                     when (val poll = rpcClient.pollPairingOnce(pending)) {
                         PairingPollStatus.Pending -> continue
                         PairingPollStatus.Rejected -> {
+                            if (pairingRunCounter.get() != runId) return@launch
                             _state.update {
+                                val msg = it.t(L10nKey.PAIR_REJECTED_ERROR)
                                 it.copy(
                                     isStartingPairing = false,
                                     pendingPairingSas = null,
-                                    lastError = it.t(L10nKey.PAIR_REJECTED_ERROR),
+                                    pairingError = msg,
+                                    lastError = msg,
                                 )
                             }
                             return@launch
                         }
                         is PairingPollStatus.Approved -> {
-                            _state.update { it.copy(isStartingPairing = false, pendingPairingSas = null) }
+                            if (pairingRunCounter.get() != runId) return@launch
                             val privKeyId = "pair-priv-${poll.clientId}"
                             vault.writeBytes(privKeyId, pending.privateKeyRaw32)
 
@@ -922,11 +1017,18 @@ class GatewayCoordinator(
                             stopGatewayLifecycleLoops()
                             sseUnsupportedHosts.remove(updated.id)
                             activeSessions.remove(updated.id)
+                            standbyRateLimitedUntilMs.set(0L)
                             lifecycleMutex.withLock { lifecycleStateMachine.reset() }
                             upsertHost(updated, probeAfter = false)
                             _state.update {
                                 it.copy(
                                     activeHostId = updated.id,
+                                    isStartingPairing = false,
+                                    pendingPairingSas = null,
+                                    showQrPairingDialog = false,
+                                    isDeepLinkPairingMode = false,
+                                    pendingPairingUrl = null,
+                                    pairingError = null,
                                     gatewayLifecycleState = GatewayLifecycleState.IDLE,
                                     gatewayOfflineReason = null,
                                     gatewaySseConnected = false,
@@ -934,6 +1036,7 @@ class GatewayCoordinator(
                                 )
                             }
                             persistCurrentState()
+                            onCompleted()
                             if (ssidResolution.source == HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI) {
                                 showToast(
                                     "${_state.value.t(L10nKey.PAIR_APPROVED_TOAST)} · ${ssidResolution.autoSelectedSsid}",
@@ -943,7 +1046,6 @@ class GatewayCoordinator(
                             }
                             syncCompanionRegistration(silent = true, expectedHostId = updated.id)
                             refreshEnvironmentAndProbe()
-                            onCompleted()
                             val latestHost = _state.value.hosts.firstOrNull { it.id == updated.id } ?: updated
                             if (latestHost.normalizedSsids.isEmpty() && ssidResolution.shouldShowPicker) {
                                 _state.update { it.copy(pendingSsidPickerHostId = latestHost.id) }
@@ -953,22 +1055,30 @@ class GatewayCoordinator(
                         }
                     }
                 }
+                if (pairingRunCounter.get() != runId) return@launch
                 _state.update {
+                    val msg = "Pairing approval timed out after 120 seconds."
                     it.copy(
                         isStartingPairing = false,
                         pendingPairingSas = null,
-                        lastError = "Pairing approval timed out after 120 seconds.",
+                        pairingError = msg,
+                        lastError = msg,
                     )
                 }
             } catch (ce: CancellationException) {
-                _state.update { it.copy(isStartingPairing = false, pendingPairingSas = null) }
+                if (pairingRunCounter.get() == runId) {
+                    _state.update { it.copy(isStartingPairing = false, pendingPairingSas = null) }
+                }
                 throw ce
             } catch (e: Exception) {
+                if (pairingRunCounter.get() != runId) return@launch
+                val msg = e.message ?: e.javaClass.simpleName
                 _state.update {
                     it.copy(
                         isStartingPairing = false,
                         pendingPairingSas = null,
-                        lastError = e.message ?: e.javaClass.simpleName,
+                        pairingError = msg,
+                        lastError = msg,
                     )
                 }
             }
@@ -990,6 +1100,7 @@ class GatewayCoordinator(
 
         var syncedHostId: String? = null
         try {
+            if (isPairingTrafficPaused) return@withContext false
             val current = _state.value
             val host = current.activeHost ?: return@withContext false
             if (expectedHostId != null && host.id != expectedHostId) return@withContext false
@@ -1003,7 +1114,6 @@ class GatewayCoordinator(
             lastSyncAttemptByHost[host.id] = nowSecs
 
             val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
-            val session = getOrCreateSession(host, forceRefresh = false) ?: return@withContext false
 
             val wifi = healthProber.inspectWifiEnvironment()
             val resolvedSsid = resolveCurrentSsid(wifi, _state.value.privilegeStatus)
@@ -1031,27 +1141,46 @@ class GatewayCoordinator(
                 chipName = deviceMeta.chipName,
             )
 
-            val resp = try {
-                rpcClient.selfRegisterCompanionDevice(
-                    hostOrigin = origin,
-                    pinnedFp = pinnedFp,
-                    session = session,
-                    request = req,
-                )
-            } catch (httpErr: KirikaRpcException.HttpStatus) {
-                if (httpErr.code == 401) {
-                    val refreshedSession = getOrCreateSession(host, forceRefresh = true)
-                        ?: throw httpErr
-                    rpcClient.selfRegisterCompanionDevice(
+            var didRefreshAuth = false
+            var rateLimitRetries = 0
+            var resolvedResp: SelfRegisterCompanionDeviceResponseDto? = null
+            while (resolvedResp == null) {
+                if (isPairingTrafficPaused) return@withContext false
+                try {
+                    val session = getOrCreateSession(host, forceRefresh = didRefreshAuth)
+                        ?: return@withContext false
+                    resolvedResp = rpcClient.selfRegisterCompanionDevice(
                         hostOrigin = origin,
                         pinnedFp = pinnedFp,
-                        session = refreshedSession,
+                        session = session,
                         request = req,
                     )
-                } else {
-                    throw httpErr
+                } catch (unauth: KirikaRpcException.Unauthorized) {
+                    activeSessions.remove(host.id)
+                    if (didRefreshAuth) throw unauth
+                    didRefreshAuth = true
+                    delay(CompanionRateLimitPolicy.authRetryDelayMs(unauth.retryAfterSeconds))
+                    if (isPairingTrafficPaused) return@withContext false
+                } catch (httpErr: KirikaRpcException.HttpStatus) {
+                    if (httpErr.code == 401 && !didRefreshAuth) {
+                        activeSessions.remove(host.id)
+                        didRefreshAuth = true
+                        delay(CompanionRateLimitPolicy.authRetryDelayMs(null))
+                        if (isPairingTrafficPaused) return@withContext false
+                    } else {
+                        throw httpErr
+                    }
+                } catch (rl: KirikaRpcException.RateLimited) {
+                    if (rateLimitRetries >= CompanionRateLimitPolicy.MAX_SYNC_RATE_LIMIT_RETRIES) {
+                        throw rl
+                    }
+                    rateLimitRetries += 1
+                    val waitMs = CompanionRateLimitPolicy.clampRetryAfterSeconds(rl.retryAfterSeconds).toLong() * 1_000L
+                    delay(waitMs)
+                    if (isPairingTrafficPaused) return@withContext false
                 }
             }
+            val resp = resolvedResp
 
             val snap = resp.toSnapshot()
             val boot = resp.relayBootstrap
@@ -1110,6 +1239,16 @@ class GatewayCoordinator(
             }
             if (!silent) {
                 _state.update { it.copy(lastError = KirikaRpcException.Unimplemented().message) }
+            }
+            false
+        } catch (rl: KirikaRpcException.RateLimited) {
+            val backoffMs = CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(rl.retryAfterSeconds)
+            standbyRateLimitedUntilMs.set(System.currentTimeMillis() + backoffMs)
+            syncedHostId?.let { hostId ->
+                clearCachedRelayCredentialsForHost(hostId)
+            }
+            if (!silent) {
+                _state.update { it.copy(lastError = rl.message ?: "HTTP 429 RateLimited") }
             }
             false
         } catch (e: Exception) {
@@ -1226,6 +1365,7 @@ class GatewayCoordinator(
     }
 
     private fun ensureGatewaySseSubscribed(hostId: String) {
+        if (isPairingTrafficPaused) return
         if (hostId in sseUnsupportedHosts) return
         if (sseJob?.isActive == true && sseHostId == hostId) return
 
@@ -1236,6 +1376,7 @@ class GatewayCoordinator(
             var forceHandshakeNext = false
             try {
                 while (isActive) {
+                    if (isPairingTrafficPaused) break
                     val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: break
                     if (_state.value.activeHost?.id != hostId || host.pairedIdentity == null) break
                     val origin = host.webUiBaseUrl ?: break
@@ -1249,14 +1390,26 @@ class GatewayCoordinator(
 
                     val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
                     val eventsPath = host.lastRegistration?.effectiveEventsPath ?: DEFAULT_COMPANION_EVENTS_PATH
+                    var rateLimitedRetryAfter: Int? = null
                     val session = try {
                         getOrCreateSession(host, forceRefresh = forceHandshakeNext)
                     } catch (ce: CancellationException) {
                         throw ce
+                    } catch (rl: KirikaRpcException.RateLimited) {
+                        rateLimitedRetryAfter = rl.retryAfterSeconds
+                        null
                     } catch (_: Exception) {
                         null
                     }
                     forceHandshakeNext = false
+
+                    if (rateLimitedRetryAfter != null) {
+                        _state.update { it.copy(gatewaySseConnected = false) }
+                        val waitMs = CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(rateLimitedRetryAfter)
+                        delay(waitMs)
+                        backoffMs = maxOf(backoffMs * 2L, waitMs).coerceAtMost(60_000L)
+                        continue
+                    }
 
                     if (session == null) {
                         _state.update { it.copy(gatewaySseConnected = false) }
@@ -1292,6 +1445,7 @@ class GatewayCoordinator(
                     }
 
                     _state.update { it.copy(gatewaySseConnected = false) }
+                    if (isPairingTrafficPaused) break
 
                     val afterState = lifecycleMutex.withLock { lifecycleStateMachine.state }
                     if (afterState == GatewayLifecycleState.STANDBY_PAUSED ||
@@ -1301,10 +1455,18 @@ class GatewayCoordinator(
                     }
 
                     when (streamResult) {
-                        CompanionSseStreamResult.Unauthorized -> {
+                        is CompanionSseStreamResult.Unauthorized -> {
                             activeSessions.remove(hostId)
                             forceHandshakeNext = true
-                            delay(250L)
+                            // Wait >= 1.2s (or Retry-After) so re-handshake clears Gateway's 1,000ms backoff_base_ms.
+                            delay(CompanionRateLimitPolicy.authRetryDelayMs(streamResult.retryAfterSeconds))
+                        }
+                        is CompanionSseStreamResult.RateLimited -> {
+                            val waitMs = CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(
+                                streamResult.retryAfterSeconds,
+                            )
+                            delay(waitMs)
+                            backoffMs = maxOf(backoffMs * 2L, waitMs).coerceAtMost(60_000L)
                         }
                         CompanionSseStreamResult.Unimplemented -> {
                             sseUnsupportedHosts.add(hostId)
@@ -1350,7 +1512,14 @@ class GatewayCoordinator(
         }
     }
 
+    private sealed class StandbyProbeResult {
+        data object Resumed : StandbyProbeResult()
+        data object StillOffline : StandbyProbeResult()
+        data class RateLimited(val retryAfterSeconds: Int) : StandbyProbeResult()
+    }
+
     private fun ensureStandbyHealthPolling(hostId: String) {
+        if (isPairingTrafficPaused) return
         if (standbyHealthJob?.isActive == true && standbyHealthHostId == hostId) return
         val expectReturn = lifecycleStateMachine.lastExpectReturn
         val graceMs = lifecycleStateMachine.lastGraceMs
@@ -1362,6 +1531,7 @@ class GatewayCoordinator(
         expectReturn: Boolean,
         graceMs: Long,
     ) {
+        if (isPairingTrafficPaused) return
         stopStandbyHealthPolling()
         standbyHealthHostId = hostId
         standbyHealthJob = scope.launch {
@@ -1373,43 +1543,62 @@ class GatewayCoordinator(
             val maxDelayMs = if (expectReturn) 5_000L else 10_000L
 
             while (isActive) {
+                if (isPairingTrafficPaused) break
                 val lifecycleNow = lifecycleMutex.withLock { lifecycleStateMachine.state }
                 if (lifecycleNow != GatewayLifecycleState.STANDBY_PAUSED) break
                 val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: break
                 if (_state.value.activeHost?.id != hostId || host.pairedIdentity == null) break
 
-                val resumed = probeStandbyHealthOnce(hostId)
-                if (resumed) break
-
-                delay(pollDelayMs)
-                pollDelayMs = (pollDelayMs + 1_500L).coerceAtMost(maxDelayMs)
+                when (val result = probeStandbyHealthOnce(hostId)) {
+                    StandbyProbeResult.Resumed -> break
+                    is StandbyProbeResult.RateLimited -> {
+                        val waitMs = maxOf(
+                            pollDelayMs,
+                            CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(result.retryAfterSeconds),
+                        )
+                        delay(waitMs)
+                        pollDelayMs = maxOf(
+                            pollDelayMs + 1_500L,
+                            CompanionRateLimitPolicy.MIN_BACKGROUND_RATE_LIMIT_BACKOFF_MS,
+                        ).coerceAtMost(maxOf(maxDelayMs, CompanionRateLimitPolicy.MIN_BACKGROUND_RATE_LIMIT_BACKOFF_MS))
+                    }
+                    StandbyProbeResult.StillOffline -> {
+                        delay(pollDelayMs)
+                        pollDelayMs = (pollDelayMs + 1_500L).coerceAtMost(maxDelayMs)
+                    }
+                }
             }
         }
     }
 
-    private suspend fun probeStandbyHealthOnce(hostId: String): Boolean {
+    private suspend fun probeStandbyHealthOnce(hostId: String): StandbyProbeResult {
+        if (isPairingTrafficPaused) return StandbyProbeResult.StillOffline
         val lifecycleNow = lifecycleMutex.withLock { lifecycleStateMachine.state }
-        if (lifecycleNow != GatewayLifecycleState.STANDBY_PAUSED) return false
+        if (lifecycleNow != GatewayLifecycleState.STANDBY_PAUSED) return StandbyProbeResult.StillOffline
 
-        val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: return false
-        val origin = host.webUiBaseUrl ?: return false
-        if (host.pairedIdentity == null) return false
+        val host = _state.value.hosts.firstOrNull { it.id == hostId } ?: return StandbyProbeResult.StillOffline
+        val origin = host.webUiBaseUrl ?: return StandbyProbeResult.StillOffline
+        if (host.pairedIdentity == null) return StandbyProbeResult.StillOffline
 
         val wifi = healthProber.inspectWifiEnvironment()
-        if (!wifi.isOnWifi) return false
+        if (!wifi.isOnWifi) return StandbyProbeResult.StillOffline
         val priv = proxyController.inspectStatus(_state.value.backendPreference)
         val resolvedSsid = resolveCurrentSsid(wifi, priv)
         val isOnHomeWifi = host.matchesWifiSsid(resolvedSsid)
-        if (!isOnHomeWifi) return false
+        if (!isOnHomeWifi) return StandbyProbeResult.StillOffline
 
         val pinnedFp = host.gatewayCertFingerprint.ifEmpty { null }
         val session = try {
             getOrCreateSession(host, forceRefresh = false)
         } catch (ce: CancellationException) {
             throw ce
+        } catch (rl: KirikaRpcException.RateLimited) {
+            val backoffMs = CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(rl.retryAfterSeconds)
+            standbyRateLimitedUntilMs.set(System.currentTimeMillis() + backoffMs)
+            return StandbyProbeResult.RateLimited(rl.retryAfterSeconds)
         } catch (_: Exception) {
             null
-        } ?: return false
+        } ?: return StandbyProbeResult.StillOffline
 
         var outcome = rpcClient.probeGatewayHealth(
             hostOrigin = origin,
@@ -1418,13 +1607,21 @@ class GatewayCoordinator(
         )
         if (outcome is GatewayHealthProbeOutcome.Unauthorized) {
             // Re-handshake P-256 session using stored Keystore identity keypair — NEVER re-pair!
+            // Wait >= 1.2s (or Retry-After) first so we never collide with Gateway's 1,000ms backoff_base_ms.
+            activeSessions.remove(hostId)
+            delay(CompanionRateLimitPolicy.authRetryDelayMs(outcome.retryAfterSeconds))
+            if (isPairingTrafficPaused) return StandbyProbeResult.StillOffline
             val refreshedSession = try {
                 getOrCreateSession(host, forceRefresh = true)
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (rl: KirikaRpcException.RateLimited) {
+                val backoffMs = CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(rl.retryAfterSeconds)
+                standbyRateLimitedUntilMs.set(System.currentTimeMillis() + backoffMs)
+                return StandbyProbeResult.RateLimited(rl.retryAfterSeconds)
             } catch (_: Exception) {
                 null
-            } ?: return false
+            } ?: return StandbyProbeResult.StillOffline
             outcome = rpcClient.probeGatewayHealth(
                 hostOrigin = origin,
                 pinnedFp = pinnedFp,
@@ -1432,11 +1629,12 @@ class GatewayCoordinator(
             )
         }
 
-        return when (outcome) {
+        return when (val finalOutcome = outcome) {
             is GatewayHealthProbeOutcome.Online -> {
+                standbyRateLimitedUntilMs.set(0L)
                 val actions = lifecycleMutex.withLock {
                     lifecycleStateMachine.onHealthProbeResult(
-                        health = outcome.status,
+                        health = finalOutcome.status,
                         userWantsProxyEnabled = _state.value.userWantsProxyEnabled,
                         isOnHomeWifi = isOnHomeWifi,
                     )
@@ -1451,7 +1649,21 @@ class GatewayCoordinator(
                         }
                     }
                 }
-                true
+                StandbyProbeResult.Resumed
+            }
+            is GatewayHealthProbeOutcome.RateLimited -> {
+                val backoffMs = CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(finalOutcome.retryAfterSeconds)
+                standbyRateLimitedUntilMs.set(System.currentTimeMillis() + backoffMs)
+                _state.update {
+                    it.copy(
+                        lastProbe = HealthProbeSnapshot(
+                            reachable = false,
+                            latencyMs = null,
+                            detail = "Standby /health: HTTP 429 (Retry-After: ${finalOutcome.retryAfterSeconds}s)",
+                        ),
+                    )
+                }
+                StandbyProbeResult.RateLimited(finalOutcome.retryAfterSeconds)
             }
             is GatewayHealthProbeOutcome.Offline -> {
                 _state.update {
@@ -1459,14 +1671,14 @@ class GatewayCoordinator(
                         lastProbe = HealthProbeSnapshot(
                             reachable = false,
                             latencyMs = null,
-                            detail = "Standby /health: ${outcome.detail}",
+                            detail = "Standby /health: ${finalOutcome.detail}",
                         ),
                     )
                 }
-                false
+                StandbyProbeResult.StillOffline
             }
-            GatewayHealthProbeOutcome.Unauthorized,
-            GatewayHealthProbeOutcome.Unimplemented -> false
+            is GatewayHealthProbeOutcome.Unauthorized,
+            GatewayHealthProbeOutcome.Unimplemented -> StandbyProbeResult.StillOffline
         }
     }
 

@@ -4,6 +4,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -11,6 +13,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import network.shirabe.linker.core.CompanionGatewaySseEvent
+import network.shirabe.linker.core.CompanionRateLimitPolicy
 import network.shirabe.linker.core.CompanionSseParser
 import network.shirabe.linker.core.DEFAULT_COMPANION_EVENTS_PATH
 import network.shirabe.linker.core.DEFAULT_GATEWAY_HEALTH_PATH
@@ -30,6 +33,20 @@ import java.util.concurrent.TimeUnit
 
 sealed class KirikaRpcException(message: String) : Exception(message) {
     class InvalidEndpoint : KirikaRpcException("Invalid Mac Gateway URL.")
+    class Unauthorized(val body: String, val retryAfterSeconds: Int? = null) :
+        KirikaRpcException("Gateway session expired or unauthorized: $body")
+
+    class RateLimited(val retryAfterSeconds: Int, val body: String = "") :
+        KirikaRpcException(
+            buildString {
+                append("Gateway RPC HTTP 429 (Retry-After: ${retryAfterSeconds}s)")
+                if (body.isNotEmpty()) {
+                    append(": ")
+                    append(body)
+                }
+            },
+        )
+
     class HttpStatus(val code: Int, val body: String) :
         KirikaRpcException("Gateway RPC HTTP $code: $body")
 
@@ -112,14 +129,16 @@ sealed class PairingPollStatus {
 sealed class GatewayHealthProbeOutcome {
     data class Online(val status: GatewayHealthStatus) : GatewayHealthProbeOutcome()
     data class Offline(val detail: String) : GatewayHealthProbeOutcome()
-    data object Unauthorized : GatewayHealthProbeOutcome()
+    data class Unauthorized(val retryAfterSeconds: Int? = null) : GatewayHealthProbeOutcome()
+    data class RateLimited(val retryAfterSeconds: Int, val detail: String = "") : GatewayHealthProbeOutcome()
     data object Unimplemented : GatewayHealthProbeOutcome()
 }
 
 /** Terminal reason why a `GET /api/v1/companion/events` SSE stream ended. */
 sealed class CompanionSseStreamResult {
     data object Ended : CompanionSseStreamResult()
-    data object Unauthorized : CompanionSseStreamResult()
+    data class Unauthorized(val retryAfterSeconds: Int? = null) : CompanionSseStreamResult()
+    data class RateLimited(val retryAfterSeconds: Int, val detail: String = "") : CompanionSseStreamResult()
     data object Unimplemented : CompanionSseStreamResult()
     data class HttpError(val code: Int, val detail: String) : CompanionSseStreamResult()
 }
@@ -134,6 +153,7 @@ class KirikaRpcClient(
         PinnedGatewayTrustManager.buildHttpClient(fp)
     },
     private val sseReadTimeoutSeconds: Long = DEFAULT_SSE_READ_TIMEOUT_SECONDS,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -177,12 +197,15 @@ class KirikaRpcClient(
             clientCommit = KirikaCrypto.base64Encode(clientCommit),
             clientCodeMac = KirikaCrypto.base64Encode(clientCodeMac),
         )
-        val submitRaw = postBootstrapJson(
-            origin = fragment.hostOrigin,
-            pinnedFp = fragment.targetCertFpHex,
-            path = "/kirika.control.v1.AccessService/SubmitPairingRequest",
-            bodyBytes = json.encodeToString(submitReq).toByteArray(Charsets.UTF_8),
-        )
+        val submitBodyBytes = json.encodeToString(submitReq).toByteArray(Charsets.UTF_8)
+        val submitRaw = withRateLimitRetry(CompanionRateLimitPolicy.MAX_PAIRING_RATE_LIMIT_RETRIES) {
+            postBootstrapJson(
+                origin = fragment.hostOrigin,
+                pinnedFp = fragment.targetCertFpHex,
+                path = "/kirika.control.v1.AccessService/SubmitPairingRequest",
+                bodyBytes = submitBodyBytes,
+            )
+        }
         val submitResp = decodeJson<SubmitPairingRespDto>(submitRaw)
 
         val candidateId = KirikaCrypto.base64Decode(submitResp.candidateId)
@@ -247,12 +270,15 @@ class KirikaRpcClient(
                 popSig = KirikaCrypto.base64Encode(popSig),
             ),
         )
-        val revealRaw = postBootstrapJson(
-            origin = fragment.hostOrigin,
-            pinnedFp = fragment.targetCertFpHex,
-            path = "/kirika.control.v1.AccessService/ClaimPairingResult",
-            bodyBytes = json.encodeToString(revealReq).toByteArray(Charsets.UTF_8),
-        )
+        val revealBodyBytes = json.encodeToString(revealReq).toByteArray(Charsets.UTF_8)
+        val revealRaw = withRateLimitRetry(CompanionRateLimitPolicy.MAX_PAIRING_RATE_LIMIT_RETRIES) {
+            postBootstrapJson(
+                origin = fragment.hostOrigin,
+                pinnedFp = fragment.targetCertFpHex,
+                path = "/kirika.control.v1.AccessService/ClaimPairingResult",
+                bodyBytes = revealBodyBytes,
+            )
+        }
         val revealResp = decodeJson<RevealPairingRespDto>(revealRaw)
         val serverSas = revealResp.pendingApproval?.sas6digit
             ?: revealResp.pendingApproval?.sas6digitSnake
@@ -273,30 +299,32 @@ class KirikaRpcClient(
 
     suspend fun pollPairingOnce(pending: PendingPairingSession): PairingPollStatus =
         withContext(Dispatchers.IO) {
-            val pollNonce16 = KirikaCrypto.randomBytes(16)
-            val popInput = KirikaCrypto.buildPollPopInput(
-                coreInstanceId16 = pending.parsed.coreInstanceId,
-                candidateId16 = pending.candidateId,
-                pollNonce16 = pollNonce16,
-            )
-            val sig64 = KirikaCrypto.signP256Fixed64(
-                privateKeyRaw32 = pending.privateKeyRaw32,
-                message = popInput,
-            )
+            val raw = withRateLimitRetry(CompanionRateLimitPolicy.MAX_PAIRING_RATE_LIMIT_RETRIES) {
+                val pollNonce16 = KirikaCrypto.randomBytes(16)
+                val popInput = KirikaCrypto.buildPollPopInput(
+                    coreInstanceId16 = pending.parsed.coreInstanceId,
+                    candidateId16 = pending.candidateId,
+                    pollNonce16 = pollNonce16,
+                )
+                val sig64 = KirikaCrypto.signP256Fixed64(
+                    privateKeyRaw32 = pending.privateKeyRaw32,
+                    message = popInput,
+                )
 
-            val pollReq = PollPairingReqDto(
-                poll = PollPairingInnerDto(
-                    candidateId = KirikaCrypto.base64Encode(pending.candidateId),
-                    pollNonce = KirikaCrypto.base64Encode(pollNonce16),
-                    pollPopSig = KirikaCrypto.base64Encode(sig64),
-                ),
-            )
-            val raw = postBootstrapJson(
-                origin = pending.parsed.hostOrigin,
-                pinnedFp = pending.parsed.targetCertFpHex,
-                path = "/kirika.control.v1.AccessService/ClaimPairingResult",
-                bodyBytes = json.encodeToString(pollReq).toByteArray(Charsets.UTF_8),
-            )
+                val pollReq = PollPairingReqDto(
+                    poll = PollPairingInnerDto(
+                        candidateId = KirikaCrypto.base64Encode(pending.candidateId),
+                        pollNonce = KirikaCrypto.base64Encode(pollNonce16),
+                        pollPopSig = KirikaCrypto.base64Encode(sig64),
+                    ),
+                )
+                postBootstrapJson(
+                    origin = pending.parsed.hostOrigin,
+                    pinnedFp = pending.parsed.targetCertFpHex,
+                    path = "/kirika.control.v1.AccessService/ClaimPairingResult",
+                    bodyBytes = json.encodeToString(pollReq).toByteArray(Charsets.UTF_8),
+                )
+            }
             val resp = decodeJson<PollPairingRespDto>(raw)
             if (resp.rejected == true) {
                 return@withContext PairingPollStatus.Rejected
@@ -478,7 +506,17 @@ class KirikaRpcClient(
             call.execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 when {
-                    resp.code == 401 -> GatewayHealthProbeOutcome.Unauthorized
+                    resp.code == 401 -> GatewayHealthProbeOutcome.Unauthorized(
+                        retryAfterSeconds = CompanionRateLimitPolicy.parseOptionalRetryAfterSeconds(
+                            resp.header("Retry-After"),
+                        ),
+                    )
+                    resp.code == 429 -> GatewayHealthProbeOutcome.RateLimited(
+                        retryAfterSeconds = CompanionRateLimitPolicy.parseRetryAfterSeconds(
+                            resp.header("Retry-After"),
+                        ),
+                        detail = text.take(140),
+                    )
                     resp.code == 404 || resp.code == 501 -> GatewayHealthProbeOutcome.Unimplemented
                     resp.isSuccessful -> {
                         val parsed = GatewayHealthParser.parseHttp200Body(text)
@@ -535,7 +573,20 @@ class KirikaRpcClient(
         try {
             call.execute().use { resp ->
                 when {
-                    resp.code == 401 -> return@withContext CompanionSseStreamResult.Unauthorized
+                    resp.code == 401 -> return@withContext CompanionSseStreamResult.Unauthorized(
+                        retryAfterSeconds = CompanionRateLimitPolicy.parseOptionalRetryAfterSeconds(
+                            resp.header("Retry-After"),
+                        ),
+                    )
+                    resp.code == 429 -> {
+                        val snippet = runCatching { resp.body?.string().orEmpty().take(240) }.getOrDefault("")
+                        return@withContext CompanionSseStreamResult.RateLimited(
+                            retryAfterSeconds = CompanionRateLimitPolicy.parseRetryAfterSeconds(
+                                resp.header("Retry-After"),
+                            ),
+                            detail = snippet,
+                        )
+                    }
                     resp.code == 404 || resp.code == 501 -> return@withContext CompanionSseStreamResult.Unimplemented
                     !resp.isSuccessful -> {
                         val snippet = runCatching { resp.body?.string().orEmpty().take(240) }.getOrDefault("")
@@ -582,6 +633,10 @@ class KirikaRpcClient(
                 val bytes = resp.body?.bytes() ?: ByteArray(0)
                 if (!resp.isSuccessful) {
                     val snippet = bytes.toString(Charsets.UTF_8).take(240)
+                    if (resp.code == 429) {
+                        val retryAfter = CompanionRateLimitPolicy.parseRetryAfterSeconds(resp.header("Retry-After"))
+                        throw KirikaRpcException.RateLimited(retryAfter, snippet)
+                    }
                     throw KirikaRpcException.HttpStatus(resp.code, snippet)
                 }
                 if (bytes.isEmpty()) {
@@ -684,6 +739,14 @@ class KirikaRpcClient(
         val client = clientFactory(pinnedFp)
         client.newCall(request).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
+            if (resp.code == 401) {
+                val retryAfter = CompanionRateLimitPolicy.parseOptionalRetryAfterSeconds(resp.header("Retry-After"))
+                throw KirikaRpcException.Unauthorized(text.take(240), retryAfter)
+            }
+            if (resp.code == 429) {
+                val retryAfter = CompanionRateLimitPolicy.parseRetryAfterSeconds(resp.header("Retry-After"))
+                throw KirikaRpcException.RateLimited(retryAfter, text.take(240))
+            }
             if (resp.code == 404 || resp.code == 501) {
                 throw KirikaRpcException.Unimplemented()
             }
@@ -691,9 +754,38 @@ class KirikaRpcClient(
                 if (text.contains("\"unimplemented\"")) {
                     throw KirikaRpcException.Unimplemented()
                 }
+                if (text.contains("\"unauthenticated\"")) {
+                    val retryAfter = CompanionRateLimitPolicy.parseOptionalRetryAfterSeconds(resp.header("Retry-After"))
+                    throw KirikaRpcException.Unauthorized(text.take(240), retryAfter)
+                }
+                if (text.contains("\"resource_exhausted\"")) {
+                    val retryAfter = CompanionRateLimitPolicy.parseRetryAfterSeconds(resp.header("Retry-After"))
+                    throw KirikaRpcException.RateLimited(retryAfter, text.take(240))
+                }
                 throw KirikaRpcException.HttpStatus(resp.code, text.take(240))
             }
             return text
+        }
+    }
+
+    private suspend fun <T> withRateLimitRetry(
+        maxRetries: Int,
+        block: suspend () -> T,
+    ): T {
+        var attempt = 0
+        while (true) {
+            try {
+                return block()
+            } catch (rl: KirikaRpcException.RateLimited) {
+                if (attempt >= maxRetries) {
+                    throw rl
+                }
+                attempt += 1
+                currentCoroutineContext().ensureActive()
+                val waitMs = CompanionRateLimitPolicy.clampRetryAfterSeconds(rl.retryAfterSeconds).toLong() * 1_000L
+                delayFn(waitMs)
+                currentCoroutineContext().ensureActive()
+            }
         }
     }
 
