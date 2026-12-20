@@ -7,11 +7,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -72,7 +67,6 @@ import kotlinx.coroutines.withContext
 import network.shirabe.linker.core.GatewayHostProfile
 import network.shirabe.linker.core.L10nKey
 import network.shirabe.linker.service.GatewayCoordinator
-import network.shirabe.linker.service.GatewayHealthProber
 import network.shirabe.linker.ui.CaInstallGuideDialog
 import network.shirabe.linker.ui.GatewayScreen
 import network.shirabe.linker.ui.HostEditorDialog
@@ -87,7 +81,6 @@ class MainActivity : ComponentActivity() {
         get() = (application as ShirabeLinkerApp).coordinator
 
     private var foregroundHeartbeatJob: Job? = null
-    private var foregroundWifiCallback: ConnectivityManager.NetworkCallback? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -132,57 +125,13 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             coordinator.handleAppForegroundResume()
         }
-        registerForegroundWifiCallback()
         startForegroundHeartbeatLoop()
     }
 
     override fun onPause() {
-        unregisterForegroundWifiCallback()
         foregroundHeartbeatJob?.cancel()
         foregroundHeartbeatJob = null
         super.onPause()
-    }
-
-    private fun registerForegroundWifiCallback() {
-        if (foregroundWifiCallback != null) return
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .build()
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (coordinator.isMonitorServiceActive) return
-                lifecycleScope.launch(Dispatchers.IO) {
-                    coordinator.handleWifiReconnected()
-                }
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                if (coordinator.isMonitorServiceActive) return
-                val liveIpv4 = GatewayHealthProber.extractWifiIpv4(linkProperties)
-                lifecycleScope.launch(Dispatchers.IO) {
-                    coordinator.handleWifiLinkPropertiesChanged(liveIpv4.ifEmpty { null })
-                }
-            }
-
-            override fun onLost(network: Network) {
-                if (coordinator.isMonitorServiceActive) return
-                lifecycleScope.launch(Dispatchers.IO) {
-                    coordinator.handleWifiLostOrChanged()
-                }
-            }
-        }
-        runCatching {
-            cm.registerNetworkCallback(request, cb)
-            foregroundWifiCallback = cb
-        }
-    }
-
-    private fun unregisterForegroundWifiCallback() {
-        val cb = foregroundWifiCallback ?: return
-        foregroundWifiCallback = null
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
     private fun startForegroundHeartbeatLoop() {

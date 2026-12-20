@@ -2,6 +2,7 @@ package network.shirabe.linker.core
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -40,17 +41,21 @@ enum class GatewayLifecycleState {
     IDLE,
     /** Connected to the Mac Gateway lifecycle stream with gateway online. */
     CONNECTED,
-    /**
-     * Gateway announced a non-revoked offline transition (`restarting`, `gateway_disabled`,
-     * `enhanced_mode_disabled`, `shutting_down`). Pairing credentials remain intact, system
-     * HTTP proxy is immediately cleared (`:0`), and periodic `GET /health` probes await return.
-     */
+    /** Listener unavailable. Wake on discovery, with a slow signed safety probe. */
     STANDBY_PAUSED,
+    /** Forwarding paused. Stay subscribed, without health probes. */
+    SOFT_STANDBY,
+    LEFT_REGISTERED_LAN,
     /**
      * Gateway explicitly revoked this companion (`reason == "revoked"`). Pairing credentials
      * and cached relay credentials are deleted and system proxy is cleared (`:0`).
      */
-    REVOKED,
+    REVOKED;
+
+    val paused: Boolean get() = this == SOFT_STANDBY || this == STANDBY_PAUSED
+
+    fun fallbackDelayMs(graceMs: Long = 0L): Long? =
+        if (this == STANDBY_PAUSED) maxOf(60_000L, graceMs) else null
 }
 
 /** Typed events parsed from `GET /api/v1/companion/events`. */
@@ -65,6 +70,7 @@ sealed class CompanionGatewaySseEvent {
         val reason: GatewayOfflineReason,
         val expectReturn: Boolean,
         val graceMs: Long,
+        val keepStream: Boolean = false,
     ) : CompanionGatewaySseEvent()
 
     data class Unknown(
@@ -154,7 +160,7 @@ class CompanionSseParser {
         dataLines.clear()
 
         val effectiveEvent = eventName.ifEmpty { "message" }
-        return parseTypedEvent(effectiveEvent, payload)
+        return runCatching { parseTypedEvent(effectiveEvent, payload) }.getOrNull()
     }
 
     companion object {
@@ -197,6 +203,7 @@ class CompanionSseParser {
                 reason = reason,
                 expectReturn = expectReturn,
                 graceMs = graceMs,
+                keepStream = obj["keep_stream"] == JsonPrimitive(true),
             )
         }
 
@@ -265,18 +272,7 @@ sealed class GatewayLifecycleAction {
     ) : GatewayLifecycleAction()
 }
 
-/**
- * Pure, deterministic bidirectional Gateway lifecycle state machine.
- *
- * Guarantees:
- * - `reason == "revoked"` immediately wipes pairing credentials, clears `HTTP_PROXY` (`:0`),
- *   clears cached relay credentials, and surfaces the revoked notice (no auto-resume).
- * - All other offline reasons (`restarting`, `gateway_disabled`, `enhanced_mode_disabled`,
- *   `shutting_down`) KEEP pairing credentials intact, immediately clear `HTTP_PROXY` (`:0`),
- *   clear stale relay state, enter [GatewayLifecycleState.STANDBY_PAUSED], and probe `GET /health`.
- * - Once `GET /health` confirms `online`, emits [GatewayLifecycleAction.RefreshRegistrationAndResume]
- *   with `shouldReapplyProxy = userWantsProxyEnabled && isOnHomeWifi`.
- */
+/** State transitions are serialized with proxy decisions by the coordinator. */
 class GatewayLifecycleStateMachine {
     var state: GatewayLifecycleState = GatewayLifecycleState.IDLE
         private set
@@ -300,6 +296,19 @@ class GatewayLifecycleStateMachine {
         relayAvailable = true
     }
 
+    fun onLanDeparture() {
+        if (state == GatewayLifecycleState.REVOKED) return
+        reset()
+        state = GatewayLifecycleState.LEFT_REGISTERED_LAN
+        relayAvailable = false
+    }
+
+    fun onRegistered() {
+        if (state == GatewayLifecycleState.REVOKED) return
+        reset()
+        state = GatewayLifecycleState.CONNECTED
+    }
+
     fun onSseConnected() {
         if (state == GatewayLifecycleState.IDLE) {
             state = GatewayLifecycleState.CONNECTED
@@ -310,14 +319,17 @@ class GatewayLifecycleStateMachine {
         event: CompanionGatewaySseEvent,
         userWantsProxyEnabled: Boolean,
         isOnHomeWifi: Boolean,
-    ): List<GatewayLifecycleAction> = when (event) {
-        is CompanionGatewaySseEvent.Status -> handleStatusEvent(
-            event = event,
-            userWantsProxyEnabled = userWantsProxyEnabled,
-            isOnHomeWifi = isOnHomeWifi,
-        )
-        is CompanionGatewaySseEvent.GatewayGoingOffline -> handleGoingOfflineEvent(event)
-        is CompanionGatewaySseEvent.Unknown -> emptyList()
+    ): List<GatewayLifecycleAction> = when (state) {
+        GatewayLifecycleState.LEFT_REGISTERED_LAN, GatewayLifecycleState.REVOKED -> emptyList()
+        else -> when (event) {
+            is CompanionGatewaySseEvent.Status -> handleStatusEvent(
+                event = event,
+                userWantsProxyEnabled = userWantsProxyEnabled,
+                isOnHomeWifi = isOnHomeWifi,
+            )
+            is CompanionGatewaySseEvent.GatewayGoingOffline -> handleGoingOfflineEvent(event)
+            is CompanionGatewaySseEvent.Unknown -> emptyList()
+        }
     }
 
     fun onHealthProbeResult(
@@ -325,7 +337,7 @@ class GatewayLifecycleStateMachine {
         userWantsProxyEnabled: Boolean,
         isOnHomeWifi: Boolean,
     ): List<GatewayLifecycleAction> {
-        if (state == GatewayLifecycleState.REVOKED) {
+        if (state != GatewayLifecycleState.STANDBY_PAUSED) {
             return emptyList()
         }
         if (!health.online) {
@@ -341,17 +353,17 @@ class GatewayLifecycleStateMachine {
             }
         }
 
-        if (state == GatewayLifecycleState.STANDBY_PAUSED) {
+        if (health.relayAvailable != false) {
             state = GatewayLifecycleState.CONNECTED
             lastOfflineReason = null
             lastExpectReturn = false
             lastGraceMs = 0L
-            actions.add(
-                GatewayLifecycleAction.RefreshRegistrationAndResume(
-                    shouldReapplyProxy = userWantsProxyEnabled && isOnHomeWifi,
-                ),
-            )
         }
+        actions.add(
+            GatewayLifecycleAction.RefreshRegistrationAndResume(
+                shouldReapplyProxy = userWantsProxyEnabled && isOnHomeWifi && health.relayAvailable != false,
+            ),
+        )
         return actions
     }
 
@@ -360,7 +372,9 @@ class GatewayLifecycleStateMachine {
      * so stale proxy/relay credentials are never applied and `/health` polling continues cleanly.
      */
     fun onResumeRefreshFailed(): List<GatewayLifecycleAction> {
-        if (state == GatewayLifecycleState.REVOKED) return emptyList()
+        if (state == GatewayLifecycleState.REVOKED || state == GatewayLifecycleState.LEFT_REGISTERED_LAN) {
+            return emptyList()
+        }
         val reason = lastOfflineReason ?: GatewayOfflineReason.RESTARTING
         state = GatewayLifecycleState.STANDBY_PAUSED
         lastOfflineReason = reason
@@ -385,6 +399,17 @@ class GatewayLifecycleStateMachine {
         lastGeneration = event.generation
         relayAvailable = event.relayAvailable
 
+        if (state.paused) {
+            if (!event.online || !event.relayAvailable || !isOnHomeWifi) return emptyList()
+            onRegistered()
+            lastGeneration = event.generation
+            return if (userWantsProxyEnabled) {
+                listOf(GatewayLifecycleAction.RefreshRegistrationAndResume(shouldReapplyProxy = true))
+            } else {
+                emptyList()
+            }
+        }
+
         if (!event.online) {
             val reason = lastOfflineReason ?: GatewayOfflineReason.GATEWAY_DISABLED
             state = GatewayLifecycleState.STANDBY_PAUSED
@@ -406,18 +431,10 @@ class GatewayLifecycleStateMachine {
         if (!event.relayAvailable) {
             actions.add(GatewayLifecycleAction.ClearCachedRelayState)
         }
-        val wasPaused = (state == GatewayLifecycleState.STANDBY_PAUSED)
         state = GatewayLifecycleState.CONNECTED
         lastOfflineReason = null
         lastExpectReturn = false
         lastGraceMs = 0L
-        if (wasPaused) {
-            actions.add(
-                GatewayLifecycleAction.RefreshRegistrationAndResume(
-                    shouldReapplyProxy = userWantsProxyEnabled && isOnHomeWifi,
-                ),
-            )
-        }
         return actions
     }
 
@@ -439,6 +456,10 @@ class GatewayLifecycleStateMachine {
             )
         }
 
+        if (event.keepStream) {
+            state = GatewayLifecycleState.SOFT_STANDBY
+            return listOf(GatewayLifecycleAction.ClearSystemProxy, GatewayLifecycleAction.ClearCachedRelayState)
+        }
         state = GatewayLifecycleState.STANDBY_PAUSED
         return listOf(
             GatewayLifecycleAction.ClearSystemProxy,

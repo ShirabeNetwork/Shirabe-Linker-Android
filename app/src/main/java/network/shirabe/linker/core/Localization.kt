@@ -46,6 +46,7 @@ enum class L10nKey {
     STATUS_ACTIVE,
     STATUS_STANDBY,
     STATUS_GATEWAY_PAUSED,
+    STATUS_LEFT_REGISTERED_LAN,
     STATUS_AUTO_PAUSED,
     STATUS_NOT_CONFIGURED,
     STATUS_DISABLED,
@@ -255,6 +256,14 @@ object L10n {
             CompanionLocale.FR to "En veille (réseau direct)",
             CompanionLocale.ES to "En espera (red directa)",
             CompanionLocale.RU to "Ожидание (прямая сеть)",
+        ),
+        L10nKey.STATUS_LEFT_REGISTERED_LAN to mapOf(
+            CompanionLocale.EN to "Left registered LAN — Relay paused until return",
+            CompanionLocale.ZH to "已离开注册局域网，返回后自动恢复中继",
+            CompanionLocale.DE to "Registriertes LAN verlassen – Relay pausiert bis zur Rückkehr",
+            CompanionLocale.FR to "Réseau local enregistré quitté — relais en pause jusqu’au retour",
+            CompanionLocale.ES to "Fuera de la red local registrada — retransmisión en pausa hasta volver",
+            CompanionLocale.RU to "Вне зарегистрированной сети — ретрансляция приостановлена до возвращения",
         ),
         L10nKey.STATUS_GATEWAY_PAUSED to mapOf(
             CompanionLocale.EN to "Standby · Gateway Paused (:0)",

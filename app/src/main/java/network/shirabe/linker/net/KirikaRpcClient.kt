@@ -2,7 +2,10 @@ package network.shirabe.linker.net
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -25,6 +28,7 @@ import network.shirabe.linker.core.ParsedKirikaPairingFragment
 import network.shirabe.linker.core.SelfRegisterCompanionDeviceRequestDto
 import network.shirabe.linker.core.SelfRegisterCompanionDeviceResponseDto
 import network.shirabe.linker.core.sanitizeCompanionEventsPath
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -160,6 +164,22 @@ class KirikaRpcClient(
         encodeDefaults = true
         explicitNulls = false
     }
+
+    /** Keep DNS and sockets on the inspected Wi-Fi, including across default-network changes. */
+    fun onNetwork(network: android.net.Network) = KirikaRpcClient(
+        clientFactory = { pin ->
+            clientFactory(pin).newBuilder()
+                .proxy(java.net.Proxy.NO_PROXY)
+                .followRedirects(false)
+                .socketFactory(network.socketFactory)
+                .dns(object : okhttp3.Dns {
+                    override fun lookup(hostname: String) = network.getAllByName(hostname).toList()
+                })
+                .build()
+        },
+        sseReadTimeoutSeconds = sseReadTimeoutSeconds,
+        delayFn = delayFn,
+    )
 
     // MARK: - Native 3-Step Pairing (Commit -> Reveal -> Poll)
 
@@ -501,9 +521,8 @@ class KirikaRpcClient(
         )
         val client = clientFactory(pinnedFp)
         val call = client.newCall(req)
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
         try {
-            call.execute().use { resp ->
+            call.cancellable { resp ->
                 val text = resp.body?.string().orEmpty()
                 when {
                     resp.code == 401 -> GatewayHealthProbeOutcome.Unauthorized(
@@ -535,9 +554,8 @@ class KirikaRpcClient(
             if (!currentCoroutineContext().isActive) {
                 throw CancellationException("Health probe cancelled", e)
             }
+            if (e is javax.net.ssl.SSLException) throw e
             GatewayHealthProbeOutcome.Offline(e.message?.take(140) ?: e.javaClass.simpleName)
-        } finally {
-            cancelHandle?.dispose()
         }
     }
 
@@ -569,39 +587,41 @@ class KirikaRpcClient(
             .callTimeout(0L, TimeUnit.MILLISECONDS)
             .build()
         val call = sseClient.newCall(req)
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
         try {
-            call.execute().use { resp ->
+            call.cancellable { resp ->
                 when {
-                    resp.code == 401 -> return@withContext CompanionSseStreamResult.Unauthorized(
+                    resp.code == 401 -> return@cancellable CompanionSseStreamResult.Unauthorized(
                         retryAfterSeconds = CompanionRateLimitPolicy.parseOptionalRetryAfterSeconds(
                             resp.header("Retry-After"),
                         ),
                     )
                     resp.code == 429 -> {
                         val snippet = runCatching { resp.body?.string().orEmpty().take(240) }.getOrDefault("")
-                        return@withContext CompanionSseStreamResult.RateLimited(
+                        return@cancellable CompanionSseStreamResult.RateLimited(
                             retryAfterSeconds = CompanionRateLimitPolicy.parseRetryAfterSeconds(
                                 resp.header("Retry-After"),
                             ),
                             detail = snippet,
                         )
                     }
-                    resp.code == 404 || resp.code == 501 -> return@withContext CompanionSseStreamResult.Unimplemented
+                    resp.code == 404 || resp.code == 501 -> return@cancellable CompanionSseStreamResult.Unimplemented
                     !resp.isSuccessful -> {
                         val snippet = runCatching { resp.body?.string().orEmpty().take(240) }.getOrDefault("")
-                        return@withContext CompanionSseStreamResult.HttpError(resp.code, snippet)
+                        return@cancellable CompanionSseStreamResult.HttpError(resp.code, snippet)
                     }
                 }
 
                 onConnected()
-                val source = resp.body?.source() ?: return@withContext CompanionSseStreamResult.Ended
+                val source = resp.body?.source() ?: return@cancellable CompanionSseStreamResult.Ended
                 val parser = CompanionSseParser()
                 while (currentCoroutineContext().isActive) {
                     val line = source.readUtf8Line() ?: break
                     val event = parser.feedLine(line)
                     if (event != null) {
                         onEvent(event)
+                        if (event is CompanionGatewaySseEvent.GatewayGoingOffline &&
+                            (!event.keepStream || event.reason.wipesPairingCredentials)
+                        ) break
                     }
                 }
                 CompanionSseStreamResult.Ended
@@ -613,9 +633,6 @@ class KirikaRpcClient(
                 throw CancellationException("SSE stream cancelled", e)
             }
             throw e
-        } finally {
-            cancelHandle?.dispose()
-            call.cancel()
         }
     }
 
@@ -648,7 +665,7 @@ class KirikaRpcClient(
 
     // MARK: - Transport Helpers
 
-    private fun postBootstrapJson(
+    private suspend fun postBootstrapJson(
         origin: String,
         pinnedFp: String?,
         path: String,
@@ -667,7 +684,7 @@ class KirikaRpcClient(
         return executeJson(req, pinnedFp)
     }
 
-    private fun postSignedJson(
+    private suspend fun postSignedJson(
         origin: String,
         pinnedFp: String?,
         session: ActiveKirikaSession,
@@ -735,9 +752,27 @@ class KirikaRpcClient(
         }
     }
 
-    private fun executeJson(request: Request, pinnedFp: String?): String {
+    // A normal Job completion handler fires only after a blocking read returns. This child
+    // cancels the socket as soon as its parent is cancelled, even during an idle SSE read.
+    private suspend fun <T> Call.cancellable(block: suspend (okhttp3.Response) -> T): T = coroutineScope {
+        ensureActive()
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                this@cancellable.cancel()
+            }
+        }
+        try {
+            execute().use { block(it) }
+        } finally {
+            watcher.cancel()
+        }
+    }
+
+    private suspend fun executeJson(request: Request, pinnedFp: String?): String {
         val client = clientFactory(pinnedFp)
-        client.newCall(request).execute().use { resp ->
+        return client.newCall(request).cancellable { resp ->
             val text = resp.body?.string().orEmpty()
             if (resp.code == 401) {
                 val retryAfter = CompanionRateLimitPolicy.parseOptionalRetryAfterSeconds(resp.header("Retry-After"))
@@ -764,7 +799,7 @@ class KirikaRpcClient(
                 }
                 throw KirikaRpcException.HttpStatus(resp.code, text.take(240))
             }
-            return text
+            text
         }
     }
 

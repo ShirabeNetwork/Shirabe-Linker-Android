@@ -8,11 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.LinkProperties
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -34,7 +29,7 @@ import network.shirabe.linker.core.SelfHealStateMachine
 /**
  * Foreground self-healing monitor service (ZERO `VpnService`).
  *
- * Watches Wi-Fi connectivity transitions via [ConnectivityManager.NetworkCallback] and runs
+ * Keeps the coordinator’s default-network observer alive and runs
  * periodic off-main-thread TCP reachability probes against the Mac Gateway. If the device
  * leaves the target Wi-Fi or the Mac goes offline, automatically resets
  * `Settings.Global.HTTP_PROXY` to `:0` so internet access is never stranded.
@@ -43,7 +38,6 @@ class GatewayMonitorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
     private var stateObserverJob: Job? = null
-    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val coordinator: GatewayCoordinator
         get() = (application as ShirabeLinkerApp).coordinator
@@ -80,7 +74,6 @@ class GatewayMonitorService : Service() {
         }
 
         coordinator.setMonitorServiceActive(true)
-        registerWifiCallback()
         startHeartbeatLoop()
         observeStateForNotification()
 
@@ -91,50 +84,10 @@ class GatewayMonitorService : Service() {
 
     override fun onDestroy() {
         coordinator.setMonitorServiceActive(false)
-        unregisterWifiCallback()
         monitorJob?.cancel()
         stateObserverJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
-    }
-
-    private fun registerWifiCallback() {
-        if (networkCallback != null) return
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val request = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .build()
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                serviceScope.launch { coordinator.handleWifiReconnected() }
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                val liveIpv4 = GatewayHealthProber.extractWifiIpv4(linkProperties)
-                serviceScope.launch {
-                    coordinator.handleWifiLinkPropertiesChanged(liveIpv4.ifEmpty { null })
-                }
-            }
-
-            override fun onLost(network: Network) {
-                serviceScope.launch { coordinator.handleWifiLostOrChanged() }
-            }
-
-            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                serviceScope.launch { coordinator.handleWifiLostOrChanged() }
-            }
-        }
-        runCatching {
-            cm.registerNetworkCallback(request, cb)
-            networkCallback = cb
-        }
-    }
-
-    private fun unregisterWifiCallback() {
-        val cb = networkCallback ?: return
-        networkCallback = null
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
     private fun startHeartbeatLoop() {
@@ -197,7 +150,9 @@ class GatewayMonitorService : Service() {
 
         val host = state.activeHost
         val contentText = when {
-            state.gatewayLifecycleState == GatewayLifecycleState.STANDBY_PAUSED ->
+            state.userWantsProxyEnabled && state.gatewayLifecycleState == GatewayLifecycleState.LEFT_REGISTERED_LAN ->
+                state.t(L10nKey.STATUS_LEFT_REGISTERED_LAN)
+            state.gatewayLifecycleState.paused ->
                 state.t(L10nKey.STATUS_GATEWAY_PAUSED)
             state.selfHealPhase == SelfHealStateMachine.Phase.AUTO_PAUSED ->
                 state.t(L10nKey.STATUS_AUTO_PAUSED)
@@ -213,6 +168,7 @@ class GatewayMonitorService : Service() {
             .setSmallIcon(R.drawable.ic_stat_ecg_pulse)
             .setContentTitle(state.t(L10nKey.NOTIFICATION_TITLE))
             .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setOngoing(true)
             .setSilent(true)
             .setOnlyAlertOnce(true)

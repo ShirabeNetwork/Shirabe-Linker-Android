@@ -60,6 +60,8 @@ data class GatewayHostProfile(
     val pairedIdentity: PairedCompanionIdentity? = null,
     /** Latest Core-verified LAN device registration snapshot (authoritative IP + ARP MAC). */
     val lastRegistration: RegisteredDeviceSnapshot? = null,
+    /** Wi-Fi network/prefix captured at pairing or authenticated registration. */
+    val registeredLanCidr: String? = null,
 ) {
     val sanitizedHost: String
         get() = hostAddress.trim()
