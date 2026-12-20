@@ -310,6 +310,7 @@ fun ShirabeErrorBanner(
     onCopy: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    summary: String? = null,
 ) {
     val danger = palette.statusDanger.toColor()
     Column(
@@ -333,12 +334,28 @@ fun ShirabeErrorBanner(
                     .padding(top = 2.dp)
                     .size(16.dp),
             )
-            Box(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (!summary.isNullOrEmpty()) {
+                    Text(
+                        text = summary,
+                        color = palette.textPrimary.toColor(),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 18.sp,
+                    )
+                }
                 SelectionContainer {
                     Text(
                         text = message,
-                        color = palette.textPrimary.toColor(),
-                        fontSize = 12.5.sp,
+                        color = if (summary.isNullOrEmpty()) {
+                            palette.textPrimary.toColor()
+                        } else {
+                            palette.textSecondary.toColor()
+                        },
+                        fontSize = if (summary.isNullOrEmpty()) 12.5.sp else 11.5.sp,
                         fontFamily = FontFamily.Monospace,
                     )
                 }

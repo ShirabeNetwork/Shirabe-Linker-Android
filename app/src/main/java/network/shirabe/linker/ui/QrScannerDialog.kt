@@ -30,6 +30,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -39,6 +41,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,6 +68,8 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import network.shirabe.linker.core.CompanionQRPayload
 import network.shirabe.linker.core.L10nKey
+import network.shirabe.linker.core.PairingErrorClassifier
+import network.shirabe.linker.core.PairingErrorKind
 import network.shirabe.linker.service.GatewayUiState
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -80,6 +86,8 @@ fun QrScannerDialog(
     onSubmitQr: (String) -> String?,
     onStartNativePairing: (String) -> Unit,
     onCancelPairing: () -> Unit,
+    onScanNewQr: () -> Unit,
+    onDismissPairingError: () -> Unit,
     onCopyText: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -87,6 +95,8 @@ fun QrScannerDialog(
     val context = LocalContext.current
     var manualLink by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
+    var scannerResetKey by remember { mutableIntStateOf(0) }
+    var lastClassifiedKind by remember { mutableStateOf<PairingErrorKind>(PairingErrorKind.Generic) }
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -98,6 +108,13 @@ fun QrScannerDialog(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasCameraPermission = granted
+    }
+
+    fun resetToFreshScanner() {
+        localError = null
+        manualLink = ""
+        scannerResetKey += 1
+        onScanNewQr()
     }
 
     fun handleDetected(raw: String) {
@@ -117,6 +134,9 @@ fun QrScannerDialog(
             localError = err
         }
     }
+
+    val shownError = localError ?: state.pairingError
+    val errorKind = shownError?.let { PairingErrorClassifier.classify(rawMessage = it) }
 
     Dialog(
         onDismissRequest = {
@@ -145,7 +165,11 @@ fun QrScannerDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = state.t(L10nKey.SCAN_QR),
+                    text = if (state.isDeepLinkPairingMode) {
+                        state.t(L10nKey.PAIR_NATIVE_TITLE)
+                    } else {
+                        state.t(L10nKey.SCAN_QR)
+                    },
                     color = p.textPrimary.toColor(),
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -244,7 +268,7 @@ fun QrScannerDialog(
                         )
                     }
                 }
-            } else {
+            } else if (!state.isDeepLinkPairingMode) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -255,10 +279,12 @@ fun QrScannerDialog(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (hasCameraPermission) {
-                        CameraXQrPreview(
-                            modifier = Modifier.fillMaxSize(),
-                            onQrDetected = ::handleDetected,
-                        )
+                        key(scannerResetKey) {
+                            CameraXQrPreview(
+                                modifier = Modifier.fillMaxSize(),
+                                onQrDetected = ::handleDetected,
+                            )
+                        }
                     } else {
                         Column(
                             modifier = Modifier.padding(20.dp),
@@ -282,52 +308,116 @@ fun QrScannerDialog(
                 }
             }
 
-            val shownError = localError ?: state.lastError
             if (shownError != null) {
+                val activeKind = errorKind ?: PairingErrorKind.Generic
                 ShirabeErrorBanner(
+                    summary = activeKind.localizedExplanationKey?.let(state::t),
                     message = shownError,
                     copyLabel = state.t(L10nKey.COPY_RAW_ERROR),
                     palette = p,
                     onCopy = { onCopyText(shownError) },
-                    onDismiss = { localError = null },
+                    onDismiss = {
+                        lastClassifiedKind = activeKind
+                        localError = null
+                        onDismissPairingError()
+                    },
                 )
             }
 
-            ShirabeCard(palette = p) {
-                OutlinedTextField(
-                    value = manualLink,
-                    onValueChange = { manualLink = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    placeholder = {
-                        Text(
-                            text = state.t(L10nKey.PASTE_QR_PLACEHOLDER),
-                            color = p.textTertiary.toColor(),
-                            fontSize = 12.5.sp,
+            if (!state.isStartingPairing && sas == null) {
+                val effectiveKind = errorKind ?: lastClassifiedKind
+                val retryUrl = state.pendingPairingUrl
+                if (state.isDeepLinkPairingMode) {
+                    ShirabeCard(palette = p) {
+                        if (effectiveKind.requiresNewQrScan || retryUrl == null) {
+                            ShirabePrimaryButton(
+                                text = state.t(L10nKey.PAIR_SCAN_NEW_QR),
+                                palette = p,
+                                icon = Icons.Rounded.QrCodeScanner,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = ::resetToFreshScanner,
+                            )
+                        } else {
+                            ShirabePrimaryButton(
+                                text = state.t(L10nKey.PAIR_RETRY),
+                                palette = p,
+                                icon = Icons.Rounded.Refresh,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    localError = null
+                                    onStartNativePairing(retryUrl)
+                                },
+                            )
+                            ShirabeSubtleButton(
+                                text = state.t(L10nKey.PAIR_SCAN_NEW_QR),
+                                palette = p,
+                                icon = Icons.Rounded.QrCodeScanner,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = ::resetToFreshScanner,
+                            )
+                        }
+                    }
+                } else {
+                    if (shownError != null && errorKind != null) {
+                        if (errorKind.requiresNewQrScan) {
+                            ShirabePrimaryButton(
+                                text = state.t(L10nKey.PAIR_SCAN_NEW_QR),
+                                palette = p,
+                                icon = Icons.Rounded.QrCodeScanner,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = ::resetToFreshScanner,
+                            )
+                        } else if (errorKind is PairingErrorKind.RateLimited && retryUrl != null) {
+                            ShirabePrimaryButton(
+                                text = state.t(L10nKey.PAIR_RETRY),
+                                palette = p,
+                                icon = Icons.Rounded.Refresh,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    localError = null
+                                    onStartNativePairing(retryUrl)
+                                },
+                            )
+                        }
+                    }
+
+                    ShirabeCard(palette = p) {
+                        OutlinedTextField(
+                            value = manualLink,
+                            onValueChange = { manualLink = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = {
+                                Text(
+                                    text = state.t(L10nKey.PASTE_QR_PLACEHOLDER),
+                                    color = p.textTertiary.toColor(),
+                                    fontSize = 12.5.sp,
+                                )
+                            },
+                            textStyle = androidx.compose.ui.text.TextStyle(
+                                color = p.textPrimary.toColor(),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.5.sp,
+                            ),
+                            minLines = 2,
+                            maxLines = 4,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = p.accent.toColor(),
+                                unfocusedBorderColor = p.border.toColor(),
+                                focusedContainerColor = p.elevatedBg.toColor(),
+                                unfocusedContainerColor = p.elevatedBg.toColor(),
+                            ),
+                            shape = RoundedCornerShape(10.dp),
                         )
-                    },
-                    textStyle = androidx.compose.ui.text.TextStyle(
-                        color = p.textPrimary.toColor(),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.5.sp,
-                    ),
-                    minLines = 2,
-                    maxLines = 4,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = p.accent.toColor(),
-                        unfocusedBorderColor = p.border.toColor(),
-                        focusedContainerColor = p.elevatedBg.toColor(),
-                        unfocusedContainerColor = p.elevatedBg.toColor(),
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                )
-                ShirabePrimaryButton(
-                    text = state.t(L10nKey.IMPORT_QR_BUTTON),
-                    palette = p,
-                    icon = Icons.Rounded.Download,
-                    enabled = manualLink.trim().isNotEmpty(),
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { handleDetected(manualLink) },
-                )
+                        ShirabePrimaryButton(
+                            text = state.t(L10nKey.IMPORT_QR_BUTTON),
+                            palette = p,
+                            icon = Icons.Rounded.Download,
+                            enabled = manualLink.trim().isNotEmpty(),
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = { handleDetected(manualLink) },
+                        )
+                    }
+                }
             }
 
             ShirabeSubtleButton(

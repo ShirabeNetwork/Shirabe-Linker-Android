@@ -42,6 +42,10 @@ class ThemeIconLocalizationTest {
         // Verify all pairing & intermediate Wi-Fi SSID picker keys have full 6-locale parity
         val wifiPickerKeys = listOf(
             L10nKey.PAIR_CONNECTING,
+            L10nKey.PAIR_RETRY,
+            L10nKey.PAIR_SCAN_NEW_QR,
+            L10nKey.PAIR_WINDOW_CLOSED_ERROR,
+            L10nKey.PAIR_RATE_LIMITED_ERROR,
             L10nKey.PICK_WIFI_TITLE,
             L10nKey.PICK_WIFI_SUBTITLE,
             L10nKey.PICK_WIFI_CONNECTED_BADGE,
