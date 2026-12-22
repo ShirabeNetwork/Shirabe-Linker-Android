@@ -500,6 +500,31 @@ class KirikaRpcClient(
         decodeJson(raw)
     }
 
+    // MARK: - Ending This Phone's Own Pairing
+
+    /**
+     * Asks Core to end the pairing of [identity], which must be the caller's own. A Core without
+     * support for that answers with an error.
+     */
+    suspend fun revokeOwnPairing(
+        hostOrigin: String,
+        pinnedFp: String,
+        identity: PairedCompanionIdentity,
+        privateKeyRaw32: ByteArray,
+    ) {
+        val session = performHandshake(hostOrigin, pinnedFp, identity, privateKeyRaw32)
+        val request = RevokeClientReqDto(clientId = identity.clientId, reason = "Ended by Shirabe Linker")
+        withContext(Dispatchers.IO) {
+            postSignedJson(
+                origin = hostOrigin,
+                pinnedFp = pinnedFp,
+                session = session,
+                path = "/kirika.control.v1.AccessService/RevokeClient",
+                bodyBytes = json.encodeToString(request).toByteArray(Charsets.UTF_8),
+            )
+        }
+    }
+
     // MARK: - Bidirectional Gateway Lifecycle SSE & Signed Health Probe
 
     /**
@@ -904,6 +929,12 @@ class KirikaRpcClient(
         val pendingApproval: PendingApprovalInnerDto? = null,
         val approved: ApprovedInnerDto? = null,
         val rejected: Boolean? = null,
+    )
+
+    @Serializable
+    private data class RevokeClientReqDto(
+        val clientId: String,
+        val reason: String,
     )
 
     @Serializable

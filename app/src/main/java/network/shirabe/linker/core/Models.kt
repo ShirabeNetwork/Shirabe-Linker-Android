@@ -110,6 +110,14 @@ data class GatewayHostProfile(
     }
 }
 
+/**
+ * The entry to reuse when pairing with a Mac. The same Mac can come back under a new address, so its
+ * identity goes before the address.
+ */
+fun List<GatewayHostProfile>.entryFor(coreInstanceIdHex: String, address: String): GatewayHostProfile? =
+    firstOrNull { it.pairedIdentity?.coreInstanceIdHex == coreInstanceIdHex }
+        ?: firstOrNull { it.sanitizedHost.equals(address, ignoreCase = true) }
+
 /** Parsed QR payload imported from Shirabe Desktop or `rgst access pair open`. */
 data class CompanionQRPayload(
     val sourceKind: SourceKind,
