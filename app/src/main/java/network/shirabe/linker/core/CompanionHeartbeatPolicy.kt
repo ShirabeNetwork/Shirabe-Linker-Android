@@ -6,8 +6,8 @@ import kotlin.math.abs
  * Reason why a proactive `NetworkService/SelfRegisterCompanionDevice` heartbeat should execute now.
  *
  * Keeps Kirika Core's Observer & Gateway device attribution accurate across Android randomized
- * Wi-Fi MAC rotation, dynamic DHCP IPv4 changes, SSID transitions, and 5-minute relay bearer
- * token expiry without occupying Android's VPN slot.
+ * Wi-Fi MAC rotation, dynamic DHCP IPv4 changes, SSID transitions, and relay bearer token renewal
+ * without occupying Android's VPN slot. A heartbeat by itself never replaces that token.
  */
 enum class CompanionHeartbeatReason {
     InitialRegistration,

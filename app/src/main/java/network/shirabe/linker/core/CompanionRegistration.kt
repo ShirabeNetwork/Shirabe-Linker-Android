@@ -62,14 +62,17 @@ data class RegisteredDeviceSnapshot(
     val masqueAvailable: Boolean,
     val relayTokenExpiresUnixSecs: Long? = null,
     val eventsPath: String? = null,
+    /** See [RelayLease.renewAtUnixSecs]. */
+    val relayTokenRenewUnixSecs: Long? = null,
 ) {
     /** Relative LAN HTTPS SSE path (defaults to `/api/v1/companion/events`). */
     val effectiveEventsPath: String
         get() = sanitizeCompanionEventsPath(eventsPath)
 
     /**
-     * Returns `true` when the short-lived relay bearer token is within [relayTokenLeadSeconds]
-     * of expiry, or when registration metadata is older than [fallbackRegistrationAgeSeconds].
+     * Returns `true` when the relay bearer token is due for renewal ([relayTokenRenewUnixSecs], or
+     * [relayTokenLeadSeconds] before expiry if that is unknown), or when there is no token and the
+     * registration metadata is older than [fallbackRegistrationAgeSeconds].
      */
     fun needsRefresh(
         nowUnixSecs: Long,
@@ -78,7 +81,7 @@ data class RegisteredDeviceSnapshot(
     ): Boolean {
         val exp = relayTokenExpiresUnixSecs
         if (masqueAvailable && exp != null && exp > 0L) {
-            return nowUnixSecs >= (exp - relayTokenLeadSeconds)
+            return nowUnixSecs >= (relayTokenRenewUnixSecs ?: (exp - relayTokenLeadSeconds))
         }
         return kotlin.math.abs(nowUnixSecs - updatedUnixSecs) > fallbackRegistrationAgeSeconds
     }
@@ -87,6 +90,7 @@ data class RegisteredDeviceSnapshot(
     fun withoutCachedRelayCredentials(): RegisteredDeviceSnapshot = copy(
         masqueAvailable = false,
         relayTokenExpiresUnixSecs = null,
+        relayTokenRenewUnixSecs = null,
     )
 }
 
@@ -100,7 +104,8 @@ data class SelfRegisterCompanionDeviceRequestDto(
     val currentSsid: String,
     val reportedLanIpv4: String,
     val wantsDhcpRegistration: Boolean = true,
-    val requestRelayBootstrap: Boolean = true,
+    /** Makes Core issue a relay token, which retires the previous one. See [RelayLease]. */
+    val requestRelayBootstrap: Boolean = false,
     val deviceKind: String? = null,
     val modelIdentifier: String? = null,
     val osName: String? = null,
