@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import network.shirabe.linker.BuildConfig
 import network.shirabe.linker.core.AppIconVariant
 import network.shirabe.linker.core.CompanionDeviceMetadata
@@ -53,6 +54,7 @@ import network.shirabe.linker.core.HealthProbeSnapshot
 import network.shirabe.linker.core.LanMembership
 import network.shirabe.linker.core.LanMembershipPolicy
 import network.shirabe.linker.core.WakeupAction
+import network.shirabe.linker.core.entryFor
 import network.shirabe.linker.core.normalizeGatewayPin
 import network.shirabe.linker.core.HomeSsidResolutionSource
 import network.shirabe.linker.core.HomeWifiSsidResolver
@@ -96,6 +98,11 @@ data class GatewayUiState(
     val selectedIcon: AppIconVariant = AppIconVariant.defaultVariant,
     val backendPreference: ProxyBackendPreference = ProxyBackendPreference.AUTO,
     val userWantsProxyEnabled: Boolean = false,
+    /**
+     * The proxy was on when the Mac ended the pairing. Pairing again turns it back on. Without that,
+     * the phone would look connected while its traffic bypasses the Mac.
+     */
+    val restoreProxyAfterPairing: Boolean = false,
     val privilegeStatus: ProxyPrivilegeStatus = ProxyPrivilegeStatus(
         hasWriteSecureSettings = false,
         shizukuInstalled = false,
@@ -143,6 +150,21 @@ data class GatewayUiState(
         }
 
     fun t(key: L10nKey): String = L10n.tr(key, locale)
+
+    /** The user's own choice for the proxy switch. It replaces one remembered from a revocation. */
+    fun withProxyChoice(enabled: Boolean): GatewayUiState =
+        copy(userWantsProxyEnabled = enabled, restoreProxyAfterPairing = false)
+
+    /** The Mac ended the pairing with [hostId]. */
+    fun withPairingRevoked(hostId: String): GatewayUiState = copy(
+        hosts = hosts.map { if (it.id == hostId) it.copy(pairedIdentity = null, lastRegistration = null) else it },
+        userWantsProxyEnabled = false,
+        restoreProxyAfterPairing = restoreProxyAfterPairing || userWantsProxyEnabled,
+    )
+
+    /** A new pairing was approved. */
+    fun withProxyRestoredAfterPairing(): GatewayUiState =
+        withProxyChoice(userWantsProxyEnabled || restoreProxyAfterPairing)
 }
 
 /**
@@ -203,8 +225,12 @@ class GatewayCoordinator(
     private val isPairingTrafficPaused: Boolean
         get() {
             val s = _state.value
-            return s.isStartingPairing || s.pendingPairingSas != null || s.showQrPairingDialog
+            return s.isStartingPairing || s.pendingPairingSas != null || s.showQrPairingDialog ||
+                replacedPairing?.isActive == true
         }
+
+    /** Runs while the Mac ends the pairing that a new one replaced. The new one registers after it. */
+    @Volatile private var replacedPairing: Job? = null
 
     val isMonitorServiceActive: Boolean
         get() = monitorServiceRunning.get()
@@ -266,6 +292,7 @@ class GatewayCoordinator(
             selectedIcon = runCatching { iconManager.currentIcon() }.getOrDefault(AppIconVariant.defaultVariant),
             backendPreference = persisted.backendPreference,
             userWantsProxyEnabled = persisted.userWantsProxyEnabled,
+            restoreProxyAfterPairing = persisted.restoreProxyAfterPairing,
         )
     }
 
@@ -279,6 +306,7 @@ class GatewayCoordinator(
                 locale = s.locale,
                 backendPreference = s.backendPreference,
                 userWantsProxyEnabled = s.userWantsProxyEnabled,
+                restoreProxyAfterPairing = s.restoreProxyAfterPairing,
             ),
         )
     }
@@ -349,12 +377,12 @@ class GatewayCoordinator(
                     persistCurrentState()
                     return
                 }
-                _state.update { it.copy(userWantsProxyEnabled = true) }
+                _state.update { it.withProxyChoice(true) }
                 persistCurrentState()
                 startMonitorService()
                 reconcileProxyAndProbe(forceApplyIfHealthy = true)
             } else {
-                _state.update { it.copy(userWantsProxyEnabled = false) }
+                _state.update { it.withProxyChoice(false) }
                 selfHeal.reset()
                 _state.update {
                     it.copy(
@@ -379,7 +407,7 @@ class GatewayCoordinator(
     }
 
     suspend fun emergencyClearSystemProxy() {
-        _state.update { it.copy(isBusy = true, lastError = null, userWantsProxyEnabled = false) }
+        _state.update { it.withProxyChoice(false).copy(isBusy = true, lastError = null) }
         selfHeal.reset()
         persistCurrentState()
         try {
@@ -646,13 +674,16 @@ class GatewayCoordinator(
     }
 
     fun deleteHost(hostId: String) {
+        // Only a gateway on the current LAN link may be contacted. Elsewhere the Mac keeps the
+        // pairing until the user removes the device there.
+        val lan = link?.takeIf { it.id == hostId && current(it) }
         if (_state.value.activeHost?.id == hostId) {
             stopGatewayLifecycleLoops()
         }
         val doomed = _state.value.hosts.firstOrNull { it.id == hostId }
         if (doomed != null) {
             vault.delete("relay-token-${doomed.id}")
-            doomed.pairedIdentity?.vaultPrivateKeyId?.let { vault.delete(it) }
+            doomed.pairedIdentity?.let { endPairing(it, doomed, lan?.rpc) }
         }
         _state.update { current ->
             val remaining = current.hosts.filterNot { it.id == hostId }
@@ -668,6 +699,35 @@ class GatewayCoordinator(
         persistCurrentState()
         requestTileUpdate()
         scope.launch { refreshEnvironmentAndProbe() }
+    }
+
+    /**
+     * Forgets the key of a pairing that this phone gives up and tells the Mac at [host] to end it,
+     * if [rpc] may contact it. Best effort: an older Core refuses, and then the entry stays on the
+     * Mac until the user removes it there.
+     */
+    private fun endPairing(
+        identity: PairedCompanionIdentity,
+        host: GatewayHostProfile,
+        rpc: KirikaRpcClient?,
+    ): Job = scope.launch {
+        val privateKey = vault.readBytes(identity.vaultPrivateKeyId)
+        vault.delete(identity.vaultPrivateKeyId)
+        // Another Mac can have taken over the address. It does not know this pairing.
+        if (rpc == null || privateKey == null || !host.webUiUsesHttps ||
+            host.pairedIdentity?.coreInstanceIdHex != identity.coreInstanceIdHex
+        ) return@launch
+        val origin = host.webUiBaseUrl ?: return@launch
+        val pin = normalizeGatewayPin(host.gatewayCertFingerprint) ?: return@launch
+        try {
+            withTimeoutOrNull(END_PAIRING_TIMEOUT_MS) {
+                rpc.revokeOwnPairing(origin, pin, identity, privateKey)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // The phone has given up the pairing either way.
+        }
     }
 
     fun openQrDialog() {
@@ -981,9 +1041,7 @@ class GatewayCoordinator(
                             val isHttps = fragment.hostOrigin.startsWith("https://", ignoreCase = true)
                             val webPort = if (originUri.port != -1) originUri.port else if (isHttps) 443 else 80
 
-                            val existing = _state.value.hosts.firstOrNull {
-                                it.sanitizedHost.equals(hostAddr, ignoreCase = true)
-                            }
+                            val existing = _state.value.hosts.entryFor(fragment.coreInstanceIdHex, hostAddr)
                             val base = existing ?: GatewayHostProfile(
                                 displayName = hostAddr,
                                 hostAddress = hostAddr,
@@ -1009,8 +1067,15 @@ class GatewayCoordinator(
                             )
                             stopGatewayLifecycleLoops()
                             upsertHost(updated, probeAfter = false)
+                            // End the old pairing before the first registration of the new one. Until
+                            // then the Mac lists this phone twice and may refuse the new registration,
+                            // because the old pairing still holds the phone's address.
+                            val replaced = base.pairedIdentity?.let {
+                                endPairing(it, updated, pairingWifi.network?.let(rpcClient::onNetwork) ?: rpcClient)
+                            }
+                            replacedPairing = replaced
                             _state.update {
-                                it.copy(
+                                it.withProxyRestoredAfterPairing().copy(
                                     activeHostId = updated.id,
                                     isStartingPairing = false,
                                     pendingPairingSas = null,
@@ -1025,6 +1090,8 @@ class GatewayCoordinator(
                                 )
                             }
                             persistCurrentState()
+                            // A revocation stopped the service together with the proxy.
+                            if (_state.value.userWantsProxyEnabled && !isMonitorServiceActive) startMonitorService()
                             onCompleted()
                             if (ssidResolution.source == HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI) {
                                 showToast(
@@ -1033,6 +1100,7 @@ class GatewayCoordinator(
                             } else {
                                 showToast(_state.value.t(L10nKey.PAIR_APPROVED_TOAST))
                             }
+                            replaced?.join()
                             refreshEnvironmentAndProbe()
                             val latestHost = _state.value.hosts.firstOrNull { it.id == updated.id } ?: updated
                             if (latestHost.normalizedSsids.isEmpty() && ssidResolution.shouldShowPicker) {
@@ -1437,12 +1505,7 @@ class GatewayCoordinator(
                 GatewayLifecycleAction.DeletePairingCredentials -> {
                     stopGatewayLifecycleLoops()
                     lan.key.identity?.let { vault.delete(it.vaultPrivateKeyId) }
-                    _state.update { s ->
-                        s.copy(
-                            hosts = s.hosts.map { if (it.id == lan.id) it.copy(pairedIdentity = null, lastRegistration = null) else it },
-                            userWantsProxyEnabled = false,
-                        )
-                    }
+                    _state.update { it.withPairingRevoked(lan.id) }
                     persistCurrentState()
                     stopMonitorService()
                     requestTileUpdate()
@@ -1576,5 +1639,10 @@ class GatewayCoordinator(
                 ComponentName(appContext, GatewayQuickTileService::class.java),
             )
         }
+    }
+
+    private companion object {
+        /** The new pairing waits this long at most for the Mac to end the old one. */
+        const val END_PAIRING_TIMEOUT_MS = 10_000L
     }
 }

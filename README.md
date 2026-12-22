@@ -28,7 +28,7 @@ Because Android's `Settings.Global.HTTP_PROXY` applies globally across networks,
 
 - **LAN departure guard** — A process-wide default-network callback watches Wi-Fi, SSID, IPv4 and prefix changes. The coordinator clears the proxy and cached relay credentials before verifying a new link. It retains the user's switch setting. A failed identity check blocks background requests on that link. Older paired profiles acquire a Wi-Fi CIDR on their next verified registration.
 - **Gateway pause** — A signed SSE `gateway_going_offline` with `keep_stream: true` pauses forwarding on the open stream. No TCP or health polling runs during this pause. An online, relay-ready status triggers fresh device registration. A missing flag means a hard stop, and revocation also removes pairing.
-- **LAN wakeup** — Android NSD watches `_shirabe-gw._tcp.` for paired certificate prefixes. Android 14+ receives live TXT updates, while earlier releases serialize service resolution. A matching boot, generation or readiness change can trigger verification. The client always uses the stored HTTPS origin and full TLS certificate pin. Discovery never supplies a trusted endpoint. A signed health probe every 60 seconds covers missed broadcasts during hard standby.
+- **LAN wakeup** — Android NSD watches `_shirabe-gw._tcp.` for paired certificate prefixes. Android 14+ receives live TXT updates, while earlier releases serialize service resolution. A matching boot, generation or readiness change can trigger verification. The client always uses the stored HTTPS origin and the full certificate pin. Discovery never supplies a trusted endpoint. A signed health probe every 60 seconds covers missed broadcasts during hard standby.
 - **Self-healing** — During normal operation the service probes the HTTP proxy port every 12 seconds. Paired hosts must complete `SelfRegisterCompanionDevice` before restoring the system proxy. Unpaired, manually configured proxies retain TCP-based recovery.
 - **Always-accessible Emergency Reset**: A dedicated **Clear / Reset System Proxy Now (`:0`)** button is available on the Gateway screen, Settings screen, and directly on the ongoing foreground notification shade.
 - **Quick Settings Tile**: Toggle the system proxy on/off straight from Android's Quick Settings panel.
@@ -45,8 +45,9 @@ Because Android's `Settings.Global.HTTP_PROXY` applies globally across networks,
   - 3-step pairing (`SubmitPairingRequest` → reveal & 6-digit SAS verification → `ClaimPairingResult` poll)
   - P-256 ECDSA + ECDH signed session handshake (`CreateAuthChallenge` → `VerifyAuthChallenge`) with RAM-only `Kirika-HMAC-v1` session keys
   - `NetworkService/SelfRegisterCompanionDevice` for zero-manual-MAC LAN registration
-  - SHA-256 DER certificate-pinned TLS trust manager
+  - TLS pinned to the gateway CA from the QR code (full SHA-256). The server certificate must be issued by that CA and made out for the host. A copied CA certificate in the chain is refused, and system trust does not count (`PinnedGatewayTls.kt`).
   - Paired P-256 private keys are encrypted at rest with a hardware-backed Android Keystore AES-256-GCM key (`setUserAuthenticationRequired(false)` — **zero biometrics**).
+- **One pairing per phone**: every pairing gets a new key and a new client id. When the phone pairs with the same Mac again, or the host is deleted on its own LAN, the app asks Core to end its previous pairing (`AccessService/RevokeClient` for its own client id), so the Mac does not collect duplicates. Older Core versions refuse, and the entry must be removed on the Mac. If the proxy was on when the Mac ended a pairing, pairing again turns it back on.
 - **Gateway CA `.crt` & LAN WebUI**: One-tap download over pinned TLS + `KeyChain.createInstallIntent()` with Android 11+ step-by-step installation guidance, plus Custom Tabs / browser shortcut to the Mac LAN WebUI.
 
 ---
