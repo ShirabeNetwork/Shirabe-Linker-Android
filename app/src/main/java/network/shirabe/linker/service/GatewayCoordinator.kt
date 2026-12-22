@@ -37,6 +37,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import network.shirabe.linker.BuildConfig
 import network.shirabe.linker.core.AppIconVariant
 import network.shirabe.linker.core.CompanionDeviceMetadata
+import network.shirabe.linker.core.CompanionGatewaySseEvent
 import network.shirabe.linker.core.CompanionHeartbeatPolicy
 import network.shirabe.linker.core.CompanionHeartbeatTrigger
 import network.shirabe.linker.core.CompanionLocale
@@ -67,7 +68,6 @@ import network.shirabe.linker.core.ProxyBackendPreference
 import network.shirabe.linker.core.ProxySpec
 import network.shirabe.linker.core.SelfHealStateMachine
 import network.shirabe.linker.core.SelfRegisterCompanionDeviceRequestDto
-import network.shirabe.linker.core.SelfRegisterCompanionDeviceResponseDto
 import network.shirabe.linker.core.ShirabePalette
 import network.shirabe.linker.core.ShirabeThemeScheme
 import network.shirabe.linker.core.WifiDiscoveryResult
@@ -75,6 +75,7 @@ import network.shirabe.linker.core.WifiShellOutputParser
 import network.shirabe.linker.data.AppPreferencesStore
 import network.shirabe.linker.data.PersistedAppConfig
 import network.shirabe.linker.data.SecureVault
+import network.shirabe.linker.data.VaultRelayLeaseStore
 import network.shirabe.linker.net.ActiveKirikaSession
 import network.shirabe.linker.net.CompanionSseStreamResult
 import network.shirabe.linker.net.GatewayHealthProbeOutcome
@@ -180,6 +181,7 @@ class GatewayCoordinator(
     private val healthProber: GatewayHealthProber = GatewayHealthProber(context),
     private val rpcClient: KirikaRpcClient = KirikaRpcClient(),
     private val iconManager: AppIconManager = AppIconManager(context),
+    private val registrar: CompanionRegistrar = CompanionRegistrar(VaultRelayLeaseStore(vault)),
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -213,6 +215,8 @@ class GatewayCoordinator(
         var sseUnsupported = false
         var sseJob: Job? = null
         var standbyHealthJob: Job? = null
+        /** Configuration generation in the last signed status on this link. */
+        var generation: Long? = null
     }
 
     private val monitorServiceRunning = AtomicBoolean(false)
@@ -551,7 +555,7 @@ class GatewayCoordinator(
             if (paired) {
                 // On process restart the system-wide setting can outlive our verified link.
                 if (_state.value.privilegeStatus.isGlobalProxyActive) clearSystemProxy()
-                clearCachedRelayCredentialsForHost(host.id)
+                suspendRelay(host.id)
                 register(next)
             } else {
                 startProbe(next, host, forceApplyIfHealthy, foreground)
@@ -585,7 +589,7 @@ class GatewayCoordinator(
             gatewayLifecycleState = GatewayLifecycleState.LEFT_REGISTERED_LAN, gatewayOfflineReason = null,
         ) }
         if (_state.value.userWantsProxyEnabled || _state.value.privilegeStatus.isGlobalProxyActive) clearSystemProxy()
-        clearCachedRelayCredentialsForHost(hostId)
+        suspendRelay(hostId)
         requestTileUpdate()
     }
 
@@ -600,7 +604,10 @@ class GatewayCoordinator(
                     s.userWantsProxyEnabled, isOnTargetNetwork = true)
                 _state.update { it.copy(selfHealPhase = selfHeal.phase, lastProbe = result) }
                 if (action == SelfHealStateMachine.Action.PAUSE_PROXY) {
-                    if (host.pairedIdentity != null) hardPause(lan) else clearSystemProxy()
+                    if (host.pairedIdentity != null) {
+                        registrar.suspectBootstrap(lan.id)
+                        hardPause(lan)
+                    } else clearSystemProxy()
                     return@withLock
                 }
                 if (!result.reachable) return@withLock
@@ -614,7 +621,9 @@ class GatewayCoordinator(
                 val heartbeat = CompanionHeartbeatPolicy.evaluate(
                     isOnWiFi = true, isHostReachable = true, hasPairedIdentity = true,
                     currentWifiIpv4 = lan.wifi.localIpv4, currentSsid = lan.wifi.ssid,
-                    lastReportedIpv4 = host.lastRegistration?.observedPeerIp, lastReportedSsid = lan.wifi.ssid,
+                    // A link has one address for life. Core may see another one, such as IPv6. That is no change.
+                    lastReportedIpv4 = if (lan.verified) lan.wifi.localIpv4 else host.lastRegistration?.observedPeerIp,
+                    lastReportedSsid = lan.wifi.ssid,
                     lastSyncAttemptUnixSecs = lan.lastAttemptSecs, lastRegistration = host.lastRegistration,
                     nowUnixSecs = System.currentTimeMillis() / 1000L, wifiJustReconnected = foreground,
                 )
@@ -681,10 +690,7 @@ class GatewayCoordinator(
             stopGatewayLifecycleLoops()
         }
         val doomed = _state.value.hosts.firstOrNull { it.id == hostId }
-        if (doomed != null) {
-            vault.delete("relay-token-${doomed.id}")
-            doomed.pairedIdentity?.let { endPairing(it, doomed, lan?.rpc) }
-        }
+        doomed?.pairedIdentity?.let { endPairing(it, doomed, lan?.rpc) }
         _state.update { current ->
             val remaining = current.hosts.filterNot { it.id == hostId }
             val nextActive = if (current.activeHostId == hostId) remaining.firstOrNull()?.id else current.activeHostId
@@ -698,7 +704,11 @@ class GatewayCoordinator(
         }
         persistCurrentState()
         requestTileUpdate()
-        scope.launch { refreshEnvironmentAndProbe() }
+        scope.launch {
+            // Only now: a registration that is just finishing stores its token as long as the entry exists.
+            registrar.forget(hostId)
+            refreshEnvironmentAndProbe()
+        }
     }
 
     /**
@@ -1067,6 +1077,7 @@ class GatewayCoordinator(
                             )
                             stopGatewayLifecycleLoops()
                             upsertHost(updated, probeAfter = false)
+                            registrar.forget(updated.id)
                             // End the old pairing before the first registration of the new one. Until
                             // then the Mac lists this phone twice and may refuse the new registration,
                             // because the old pairing still holds the phone's address.
@@ -1157,7 +1168,10 @@ class GatewayCoordinator(
         }
     }
 
-    /** Single flight per link. A late response cannot update the vault on another network. */
+    /**
+     * Single flight per link, and [CompanionRegistrar] spaces out the links. A late response cannot
+     * change the proxy on another network. A relay token in it is still kept for the next registration.
+     */
     private fun register(lan: GatewayLink, silent: Boolean = true): Deferred<Boolean>? {
         lan.registration?.takeIf { it.isActive }?.let { return it }
         if (!current(lan) || lan.lifecycle.state == GatewayLifecycleState.SOFT_STANDBY ||
@@ -1166,7 +1180,8 @@ class GatewayCoordinator(
         val host = _state.value.activeHost ?: return null
         val origin = host.webUiBaseUrl ?: return null
         val pin = normalizeGatewayPin(host.gatewayCertFingerprint) ?: return null
-        if (!host.webUiUsesHttps || host.pairedIdentity == null) return null
+        val identity = host.pairedIdentity
+        if (!host.webUiUsesHttps || identity == null) return null
         lan.standbyHealthJob?.cancel()
         lan.standbyHealthJob = null
         lan.lastAttemptSecs = System.currentTimeMillis() / 1000L
@@ -1178,11 +1193,23 @@ class GatewayCoordinator(
                 val request = SelfRegisterCompanionDeviceRequestDto(
                     deviceName = device.deviceName, deviceModel = device.deviceModel, osVersion = device.osVersion,
                     appVersion = BuildConfig.VERSION_NAME, currentSsid = lan.wifi.ssid.orEmpty(),
-                    reportedLanIpv4 = lan.wifi.localIpv4, wantsDhcpRegistration = true, requestRelayBootstrap = true,
+                    reportedLanIpv4 = lan.wifi.localIpv4, wantsDhcpRegistration = true,
                     deviceKind = device.deviceKind, modelIdentifier = device.modelIdentifier, osName = device.osName,
                     cpuArch = device.cpuArch, chipName = device.chipName,
                 )
-                val response = registerWithRetry(lan, origin, pin, request)
+                val registration = registrar.register(lan.id, identity.clientId, object : RegistrationLink {
+                    override suspend fun session() = sessionFor(lan)
+                    override fun dropSession() {
+                        lan.session = null
+                    }
+                    override suspend fun send(session: ActiveKirikaSession, requestRelayBootstrap: Boolean) =
+                        lan.rpc.selfRegisterCompanionDevice(
+                            origin, pin, session, request.copy(requestRelayBootstrap = requestRelayBootstrap),
+                        )
+                    override fun stillPaired() =
+                        _state.value.hosts.any { it.id == lan.id && it.pairedIdentity == identity }
+                })
+                val response = registration.response
                 if (response.registeredInDevices == false ||
                     (response.registeredInDevices == null && response.deviceId.isNullOrBlank() && response.relayBootstrap == null)
                 ) {
@@ -1203,20 +1230,21 @@ class GatewayCoordinator(
                     val boot = response.relayBootstrap
                     val updated = latest.copy(
                         registeredLanCidr = LanMembershipPolicy.subnet(wifi.localIpv4, wifi.prefixLength),
-                        lastRegistration = response.toSnapshot(),
+                        lastRegistration = registration.snapshot,
                         httpProxyPort = boot?.validHttpProxyPort ?: latest.httpProxyPort,
                         excludedDomains = boot?.excludedDomains?.takeIf { it.isNotEmpty() } ?: latest.excludedDomains,
                     )
-                    val token = boot?.takeIf { it.masqueAvailable == true }?.relayBearerToken?.trim()?.ifEmpty { null }
-                    if (token == null) vault.delete("relay-token-${host.id}")
-                    upsertHost(updated, bearerToken = token, probeAfter = false)
+                    upsertHost(updated, probeAfter = false)
                     lan.verified = true
                     lan.lifecycle.onRegistered()
                     if (response.eventsPath != null) lan.sseUnsupported = false
                     publishLifecycle(lan)
                     if (!silent) showToast(_state.value.t(L10nKey.DEVICE_SYNC_PAIRED))
                     if (_state.value.userWantsProxyEnabled && _state.value.privilegeStatus.isReady &&
-                        _state.value.privilegeStatus.currentGlobalHttpProxy != ProxySpec.fromProfile(updated).getOrNull()?.globalHttpProxyValue
+                        registration.mustReloadTransport(
+                            activeProxy = _state.value.privilegeStatus.currentGlobalHttpProxy,
+                            wantedProxy = ProxySpec.fromProfile(updated).getOrNull()?.globalHttpProxyValue,
+                        )
                     ) applyProxy(lan, updated)
                     ensureGatewaySseSubscribed(lan)
                     true
@@ -1249,31 +1277,6 @@ class GatewayCoordinator(
                 }
             }
         }.also { lan.registration = it }
-    }
-
-    private suspend fun registerWithRetry(
-        lan: GatewayLink,
-        origin: String,
-        pin: String,
-        request: SelfRegisterCompanionDeviceRequestDto,
-    ): SelfRegisterCompanionDeviceResponseDto {
-        var refreshed = false
-        var retries = 0
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            try {
-                val session = sessionFor(lan)
-                return lan.rpc.selfRegisterCompanionDevice(origin, pin, session, request)
-            } catch (e: KirikaRpcException.Unauthorized) {
-                lan.session = null
-                if (refreshed) throw e
-                refreshed = true
-                delay(CompanionRateLimitPolicy.authRetryDelayMs(e.retryAfterSeconds))
-            } catch (e: KirikaRpcException.RateLimited) {
-                if (retries++ >= CompanionRateLimitPolicy.MAX_SYNC_RATE_LIMIT_RETRIES) throw e
-                delay(CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(e.retryAfterSeconds))
-            }
-        }
     }
 
     private fun collectDeviceMetadata(): CompanionDeviceMetadata {
@@ -1326,8 +1329,17 @@ class GatewayCoordinator(
         ).also { lan.session = it }
     }
 
+    /** Core has withdrawn the relay token of [hostId], or no longer accepts this phone. */
     private fun clearCachedRelayCredentialsForHost(hostId: String) {
-        vault.delete("relay-token-$hostId")
+        registrar.forget(hostId)
+        suspendRelay(hostId)
+    }
+
+    /**
+     * Stops treating the relay as available. The token stays in the vault: losing a network does not
+     * end it, and replacing it would cut whatever Core still serves with it.
+     */
+    private fun suspendRelay(hostId: String) {
         _state.update { current ->
             current.copy(hosts = current.hosts.map { host ->
                 if (host.id == hostId && host.lastRegistration != null) {
@@ -1433,6 +1445,7 @@ class GatewayCoordinator(
                             control.withLock {
                                 if (current(lan) && lan.sseJob === stream) {
                                     withContext(NonCancellable) {
+                                        if (event is CompanionGatewaySseEvent.Status) noteGeneration(lan, event.generation)
                                         val actions = lan.lifecycle.onSseEvent(event, _state.value.userWantsProxyEnabled, true)
                                         executeLifecycleActions(lan, actions)
                                     }
@@ -1458,6 +1471,7 @@ class GatewayCoordinator(
                             return@launch
                         }
                         result is CompanionSseStreamResult.Unauthorized -> {
+                            clearCachedRelayCredentialsForHost(lan.id)
                             if (refreshed) {
                                 rejectLink(lan)
                                 return@launch
@@ -1483,6 +1497,12 @@ class GatewayCoordinator(
         }
     }
 
+    /** A token from before a configuration change is dead. The next heartbeat gets a new one. */
+    private fun noteGeneration(lan: GatewayLink, generation: Long) {
+        if (registrar.observeGeneration(lan.id, lan.generation, generation)) suspendRelay(lan.id)
+        lan.generation = generation
+    }
+
     private suspend fun hardPause(lan: GatewayLink) = withContext(NonCancellable) {
         executeLifecycleActions(lan, lan.lifecycle.onResumeRefreshFailed())
     }
@@ -1502,10 +1522,15 @@ class GatewayCoordinator(
                     lan.registration?.cancel()
                     clearCachedRelayCredentialsForHost(lan.id)
                 }
+                GatewayLifecycleAction.SuspendCachedRelayState -> {
+                    lan.registration?.cancel()
+                    suspendRelay(lan.id)
+                }
                 GatewayLifecycleAction.DeletePairingCredentials -> {
                     stopGatewayLifecycleLoops()
                     lan.key.identity?.let { vault.delete(it.vaultPrivateKeyId) }
                     _state.update { it.withPairingRevoked(lan.id) }
+                    registrar.forget(lan.id)
                     persistCurrentState()
                     stopMonitorService()
                     requestTileUpdate()
@@ -1559,12 +1584,16 @@ class GatewayCoordinator(
                     if (!current(lan) || lan.lifecycle.state != GatewayLifecycleState.STANDBY_PAUSED) return@launch
                     when (result) {
                         is GatewayHealthProbeOutcome.Online -> if (result.status.relayAvailable != false) {
+                            result.status.generation?.let { noteGeneration(lan, it) }
                             val actions = lan.lifecycle.onHealthProbeResult(
                                 result.status, _state.value.userWantsProxyEnabled, isOnHomeWifi = true,
                             )
                             executeLifecycleActions(lan, actions)
                         }
-                        is GatewayHealthProbeOutcome.Unauthorized -> lan.session = null
+                        is GatewayHealthProbeOutcome.Unauthorized -> {
+                            lan.session = null
+                            clearCachedRelayCredentialsForHost(lan.id)
+                        }
                         is GatewayHealthProbeOutcome.RateLimited ->
                             waitMs = maxOf(waitMs, CompanionRateLimitPolicy.backgroundRateLimitBackoffMs(result.retryAfterSeconds))
                         GatewayHealthProbeOutcome.Unimplemented -> register(lan)

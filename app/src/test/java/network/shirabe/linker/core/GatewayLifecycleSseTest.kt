@@ -261,14 +261,14 @@ class GatewayLifecycleSseTest {
         val sm = GatewayLifecycleStateMachine()
         sm.onSseConnected()
 
-        // relay_available == false while online must clear cached relay credentials immediately.
+        // relay_available == false while online stops the relay. Core has not withdrawn the token.
         val relayOffActions = sm.onSseEvent(
             event = CompanionGatewaySseEvent.Status(online = true, relayAvailable = false, generation = 3L),
             userWantsProxyEnabled = true,
             isOnHomeWifi = true,
         )
         assertEquals(GatewayLifecycleState.CONNECTED, sm.state)
-        assertEquals(listOf(GatewayLifecycleAction.ClearCachedRelayState), relayOffActions)
+        assertEquals(listOf(GatewayLifecycleAction.SuspendCachedRelayState), relayOffActions)
 
         // Pause -> recover while NOT on Home Wi-Fi -> must NOT re-apply proxy.
         sm.onSseEvent(
@@ -287,7 +287,7 @@ class GatewayLifecycleSseTest {
         )
         assertEquals(
             listOf(
-                GatewayLifecycleAction.ClearCachedRelayState,
+                GatewayLifecycleAction.SuspendCachedRelayState,
                 GatewayLifecycleAction.RefreshRegistrationAndResume(shouldReapplyProxy = false),
             ),
             resumeAway,
@@ -297,7 +297,8 @@ class GatewayLifecycleSseTest {
         val failedRefreshActions = sm.onResumeRefreshFailed()
         assertEquals(GatewayLifecycleState.STANDBY_PAUSED, sm.state)
         assertTrue(failedRefreshActions.contains(GatewayLifecycleAction.ClearSystemProxy))
-        assertTrue(failedRefreshActions.contains(GatewayLifecycleAction.ClearCachedRelayState))
+        assertTrue(failedRefreshActions.contains(GatewayLifecycleAction.SuspendCachedRelayState))
+        assertFalse(failedRefreshActions.contains(GatewayLifecycleAction.ClearCachedRelayState))
         assertTrue(failedRefreshActions.any { it is GatewayLifecycleAction.EnterStandbyAndProbeHealth })
     }
 

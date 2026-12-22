@@ -246,8 +246,14 @@ sealed class GatewayLifecycleAction {
     /** Immediately write `:0` to `Settings.Global.HTTP_PROXY` so Android returns to direct LAN. */
     data object ClearSystemProxy : GatewayLifecycleAction()
 
-    /** Delete cached relay bearer token & clear stale relay session state so stale creds are never reused. */
+    /** Core has withdrawn every relay token: delete the cached one & clear stale relay session state. */
     data object ClearCachedRelayState : GatewayLifecycleAction()
+
+    /**
+     * The relay cannot be used now, but nothing says that Core withdrew the token. Keep it. The next
+     * registration tells whether it still counts.
+     */
+    data object SuspendCachedRelayState : GatewayLifecycleAction()
 
     /** Wipe stored pairing identity & private key from hardware-backed Android Keystore vault. */
     data object DeletePairingCredentials : GatewayLifecycleAction()
@@ -349,7 +355,7 @@ class GatewayLifecycleStateMachine {
         if (health.relayAvailable != null) {
             relayAvailable = health.relayAvailable
             if (!health.relayAvailable) {
-                actions.add(GatewayLifecycleAction.ClearCachedRelayState)
+                actions.add(GatewayLifecycleAction.SuspendCachedRelayState)
             }
         }
 
@@ -381,7 +387,7 @@ class GatewayLifecycleStateMachine {
         relayAvailable = false
         return listOf(
             GatewayLifecycleAction.ClearSystemProxy,
-            GatewayLifecycleAction.ClearCachedRelayState,
+            GatewayLifecycleAction.SuspendCachedRelayState,
             GatewayLifecycleAction.EnterStandbyAndProbeHealth(
                 reason = reason,
                 expectReturn = true,
@@ -429,7 +435,7 @@ class GatewayLifecycleStateMachine {
 
         val actions = mutableListOf<GatewayLifecycleAction>()
         if (!event.relayAvailable) {
-            actions.add(GatewayLifecycleAction.ClearCachedRelayState)
+            actions.add(GatewayLifecycleAction.SuspendCachedRelayState)
         }
         state = GatewayLifecycleState.CONNECTED
         lastOfflineReason = null
