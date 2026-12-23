@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import network.shirabe.linker.net.KirikaRpcClient
 import network.shirabe.linker.net.KirikaRpcException
+import network.shirabe.linker.proxy.ActivePrivilegeBackend
 import network.shirabe.linker.service.GatewayUiState
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -19,7 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
-/** Ending the pairing that a new one replaces, and restoring the proxy after a revocation. */
+/** Ending the pairing that a new one replaces, and turning the proxy on after pairing. */
 class PairingReplacementTest {
     @Test
     fun revokesItsOwnPairingWithTheKeyOfThatPairing() = runTest {
@@ -73,7 +74,7 @@ class PairingReplacementTest {
     }
 
     @Test
-    fun pairingAgainTurnsTheProxyBackOnOnlyIfTheRevocationTurnedItOff() {
+    fun pairingTurnsTheProxyOnUnlessTheUserTurnedItOff() {
         val mac = host("192.168.1.10", core = "aa")
         val other = host("192.168.1.30", core = "bb")
         val on = GatewayUiState(hosts = listOf(mac, other), activeHostId = mac.id, userWantsProxyEnabled = true)
@@ -83,17 +84,47 @@ class PairingReplacementTest {
         assertNull(revoked.hosts.first().pairedIdentity)
         assertEquals(other, revoked.hosts.last())
 
-        // A second revocation in between must not forget it.
-        val restored = revoked.withPairingRevoked(mac.id).withProxyRestoredAfterPairing()
-        assertTrue(restored.userWantsProxyEnabled)
-        assertFalse(restored.restoreProxyAfterPairing)
+        // The first pairing, and one after a revocation, which is not the user's off.
+        assertTrue(GatewayUiState().withProxyOnAfterPairing().userWantsProxyEnabled)
+        assertFalse(revoked.userExplicitlyDisabledProxy)
+        assertTrue(revoked.withPairingRevoked(mac.id).withProxyOnAfterPairing().userWantsProxyEnabled)
+        assertTrue(on.withProxyOnAfterPairing().userWantsProxyEnabled)
 
-        // It was off before, or the user decided in the meantime.
-        val off = on.copy(userWantsProxyEnabled = false)
-        assertFalse(off.withPairingRevoked(mac.id).withProxyRestoredAfterPairing().userWantsProxyEnabled)
-        assertFalse(revoked.withProxyChoice(false).withProxyRestoredAfterPairing().userWantsProxyEnabled)
-        // Pairing again without a revocation keeps the switch.
-        assertTrue(on.withProxyRestoredAfterPairing().userWantsProxyEnabled)
+        // The user's off stays, also with a revocation before or after it.
+        val off = on.withProxyChoice(false)
+        assertTrue(off.userExplicitlyDisabledProxy)
+        assertFalse(off.withProxyOnAfterPairing().userWantsProxyEnabled)
+        assertFalse(off.withPairingRevoked(mac.id).withProxyOnAfterPairing().userWantsProxyEnabled)
+        assertFalse(revoked.withProxyChoice(false).withProxyOnAfterPairing().userWantsProxyEnabled)
+
+        // Turning it on again ends that.
+        val onAgain = off.withProxyChoice(true)
+        assertFalse(onAgain.userExplicitlyDisabledProxy)
+        assertTrue(onAgain.withPairingRevoked(mac.id).withProxyOnAfterPairing().userWantsProxyEnabled)
+    }
+
+    @Test
+    fun syncMessageTellsWhetherTheProxyRuns() {
+        fun state(wanted: Boolean, backend: ActivePrivilegeBackend, proxy: String?) = GatewayUiState().run {
+            copy(
+                userWantsProxyEnabled = wanted,
+                privilegeStatus = privilegeStatus.copy(activeBackend = backend, currentGlobalHttpProxy = proxy),
+            )
+        }
+        val direct = ActivePrivilegeBackend.DIRECT_WRITE_SECURE_SETTINGS
+        val none = ActivePrivilegeBackend.NONE
+        val mac = "192.168.1.10:7890"
+        assertEquals(L10nKey.DEVICE_SYNC_PAIRED, state(true, direct, mac).syncMessageKey)
+        assertEquals(L10nKey.DEVICE_SYNC_PROXY_OFF, state(false, direct, ":0").syncMessageKey)
+        // The proxy of another app is not ours, and a failed write leaves ours off.
+        assertEquals(L10nKey.DEVICE_SYNC_PROXY_OFF, state(false, none, mac).syncMessageKey)
+        assertEquals(L10nKey.DEVICE_SYNC_PROXY_OFF, state(true, direct, ":0").syncMessageKey)
+        assertEquals(L10nKey.DEVICE_SYNC_PROXY_NEEDS_PERMISSION, state(true, none, null).syncMessageKey)
+
+        assertEquals("已同步，但代理未开启", L10n.tr(L10nKey.DEVICE_SYNC_PROXY_OFF, CompanionLocale.ZH))
+        for (key in listOf(L10nKey.DEVICE_SYNC_PROXY_OFF, L10nKey.DEVICE_SYNC_PROXY_NEEDS_PERMISSION)) {
+            assertEquals(6, CompanionLocale.entries.map { L10n.tr(key, it) }.toSet().size)
+        }
     }
 
     private fun host(address: String, core: String?) = GatewayHostProfile(

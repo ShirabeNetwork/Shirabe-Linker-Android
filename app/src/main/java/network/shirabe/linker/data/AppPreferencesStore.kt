@@ -15,7 +15,7 @@ data class PersistedAppConfig(
     val locale: CompanionLocale = CompanionLocale.detectSystem(),
     val backendPreference: ProxyBackendPreference = ProxyBackendPreference.AUTO,
     val userWantsProxyEnabled: Boolean = false,
-    val restoreProxyAfterPairing: Boolean = false,
+    val userExplicitlyDisabledProxy: Boolean = false,
 )
 
 class AppPreferencesStore(context: Context) {
@@ -47,7 +47,7 @@ class AppPreferencesStore(context: Context) {
             locale = locale,
             backendPreference = backend,
             userWantsProxyEnabled = enabled,
-            restoreProxyAfterPairing = prefs.getBoolean(KEY_RESTORE_PROXY_AFTER_PAIRING, false),
+            userExplicitlyDisabledProxy = prefs.getBoolean(KEY_USER_DISABLED_PROXY, false),
         )
     }
 
@@ -60,7 +60,7 @@ class AppPreferencesStore(context: Context) {
             .putString(KEY_LOCALE, config.locale.wireValue)
             .putString(KEY_BACKEND, config.backendPreference.wireValue)
             .putBoolean(KEY_USER_WANTS_PROXY, config.userWantsProxyEnabled)
-            .putBoolean(KEY_RESTORE_PROXY_AFTER_PAIRING, config.restoreProxyAfterPairing)
+            .putBoolean(KEY_USER_DISABLED_PROXY, config.userExplicitlyDisabledProxy)
             .apply()
     }
 
@@ -72,6 +72,6 @@ class AppPreferencesStore(context: Context) {
         private const val KEY_LOCALE = "locale"
         private const val KEY_BACKEND = "backend_preference"
         private const val KEY_USER_WANTS_PROXY = "user_wants_proxy_enabled"
-        private const val KEY_RESTORE_PROXY_AFTER_PAIRING = "restore_proxy_after_pairing"
+        private const val KEY_USER_DISABLED_PROXY = "user_explicitly_disabled_proxy"
     }
 }
