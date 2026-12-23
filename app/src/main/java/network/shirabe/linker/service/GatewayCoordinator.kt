@@ -99,11 +99,8 @@ data class GatewayUiState(
     val selectedIcon: AppIconVariant = AppIconVariant.defaultVariant,
     val backendPreference: ProxyBackendPreference = ProxyBackendPreference.AUTO,
     val userWantsProxyEnabled: Boolean = false,
-    /**
-     * The proxy was on when the Mac ended the pairing. Pairing again turns it back on. Without that,
-     * the phone would look connected while its traffic bypasses the Mac.
-     */
-    val restoreProxyAfterPairing: Boolean = false,
+    /** Only the user's own "off" sets this, not a failure or a revocation. Pairing then leaves it off. */
+    val userExplicitlyDisabledProxy: Boolean = false,
     val privilegeStatus: ProxyPrivilegeStatus = ProxyPrivilegeStatus(
         hasWriteSecureSettings = false,
         shizukuInstalled = false,
@@ -152,20 +149,34 @@ data class GatewayUiState(
 
     fun t(key: L10nKey): String = L10n.tr(key, locale)
 
-    /** The user's own choice for the proxy switch. It replaces one remembered from a revocation. */
+    /**
+     * The message after a successful sync. A sync updates the device entry on the Mac, which says
+     * nothing about the traffic.
+     */
+    val syncMessageKey: L10nKey
+        get() = when {
+            !userWantsProxyEnabled -> L10nKey.DEVICE_SYNC_PROXY_OFF
+            privilegeStatus.isGlobalProxyActive -> L10nKey.DEVICE_SYNC_PAIRED
+            !privilegeStatus.isReady -> L10nKey.DEVICE_SYNC_PROXY_NEEDS_PERMISSION
+            else -> L10nKey.DEVICE_SYNC_PROXY_OFF
+        }
+
+    /** The user's own choice for the proxy switch. */
     fun withProxyChoice(enabled: Boolean): GatewayUiState =
-        copy(userWantsProxyEnabled = enabled, restoreProxyAfterPairing = false)
+        copy(userWantsProxyEnabled = enabled, userExplicitlyDisabledProxy = !enabled)
 
     /** The Mac ended the pairing with [hostId]. */
     fun withPairingRevoked(hostId: String): GatewayUiState = copy(
         hosts = hosts.map { if (it.id == hostId) it.copy(pairedIdentity = null, lastRegistration = null) else it },
         userWantsProxyEnabled = false,
-        restoreProxyAfterPairing = restoreProxyAfterPairing || userWantsProxyEnabled,
     )
 
-    /** A new pairing was approved. */
-    fun withProxyRestoredAfterPairing(): GatewayUiState =
-        withProxyChoice(userWantsProxyEnabled || restoreProxyAfterPairing)
+    /**
+     * A new pairing was approved. It turns the proxy on, because a paired phone whose traffic bypasses
+     * the Mac looks connected but is not. If the user turned the proxy off, it stays off.
+     */
+    fun withProxyOnAfterPairing(): GatewayUiState =
+        copy(userWantsProxyEnabled = userWantsProxyEnabled || !userExplicitlyDisabledProxy)
 }
 
 /**
@@ -296,7 +307,7 @@ class GatewayCoordinator(
             selectedIcon = runCatching { iconManager.currentIcon() }.getOrDefault(AppIconVariant.defaultVariant),
             backendPreference = persisted.backendPreference,
             userWantsProxyEnabled = persisted.userWantsProxyEnabled,
-            restoreProxyAfterPairing = persisted.restoreProxyAfterPairing,
+            userExplicitlyDisabledProxy = persisted.userExplicitlyDisabledProxy,
         )
     }
 
@@ -310,7 +321,7 @@ class GatewayCoordinator(
                 locale = s.locale,
                 backendPreference = s.backendPreference,
                 userWantsProxyEnabled = s.userWantsProxyEnabled,
-                restoreProxyAfterPairing = s.restoreProxyAfterPairing,
+                userExplicitlyDisabledProxy = s.userExplicitlyDisabledProxy,
             ),
         )
     }
@@ -373,7 +384,7 @@ class GatewayCoordinator(
                 val priv = refreshPrivilegeStatus()
                 if (!priv.isReady) {
                     _state.update {
-                        it.copy(
+                        it.withProxyChoice(true).copy(
                             userWantsProxyEnabled = false,
                             lastError = "Missing WRITE_SECURE_SETTINGS / Shizuku permission. Authorize Shizuku or run: ${ProxySpec.ADB_GRANT_COMMAND}",
                         )
@@ -1086,7 +1097,7 @@ class GatewayCoordinator(
                             }
                             replacedPairing = replaced
                             _state.update {
-                                it.withProxyRestoredAfterPairing().copy(
+                                it.withProxyOnAfterPairing().copy(
                                     activeHostId = updated.id,
                                     isStartingPairing = false,
                                     pendingPairingSas = null,
@@ -1101,7 +1112,7 @@ class GatewayCoordinator(
                                 )
                             }
                             persistCurrentState()
-                            // A revocation stopped the service together with the proxy.
+                            // Not running yet after a first pairing or a revocation.
                             if (_state.value.userWantsProxyEnabled && !isMonitorServiceActive) startMonitorService()
                             onCompleted()
                             if (ssidResolution.source == HomeSsidResolutionSource.ACTIVE_CONNECTED_WIFI) {
@@ -1239,13 +1250,13 @@ class GatewayCoordinator(
                     lan.lifecycle.onRegistered()
                     if (response.eventsPath != null) lan.sseUnsupported = false
                     publishLifecycle(lan)
-                    if (!silent) showToast(_state.value.t(L10nKey.DEVICE_SYNC_PAIRED))
                     if (_state.value.userWantsProxyEnabled && _state.value.privilegeStatus.isReady &&
                         registration.mustReloadTransport(
                             activeProxy = _state.value.privilegeStatus.currentGlobalHttpProxy,
                             wantedProxy = ProxySpec.fromProfile(updated).getOrNull()?.globalHttpProxyValue,
                         )
                     ) applyProxy(lan, updated)
+                    if (!silent) showToast(_state.value.let { it.t(it.syncMessageKey) })
                     ensureGatewaySseSubscribed(lan)
                     true
                 }

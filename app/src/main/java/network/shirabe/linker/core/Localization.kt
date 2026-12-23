@@ -157,6 +157,8 @@ enum class L10nKey {
     // Native Pairing & Device Auto-Registration
     DEVICE_SYNC_TITLE,
     DEVICE_SYNC_PAIRED,
+    DEVICE_SYNC_PROXY_OFF,
+    DEVICE_SYNC_PROXY_NEEDS_PERMISSION,
     DEVICE_SYNC_UNPAIRED,
     DEVICE_SYNC_NOW,
     DEVICE_SYNC_CORE_OK,
@@ -1056,6 +1058,22 @@ object L10n {
             CompanionLocale.FR to "Appairé · Synchro auto avec le Mac",
             CompanionLocale.ES to "Emparejado · Sincronizado con Mac",
             CompanionLocale.RU to "Сопряжено · Автосинхронизация с Mac",
+        ),
+        L10nKey.DEVICE_SYNC_PROXY_OFF to mapOf(
+            CompanionLocale.EN to "Synced, but the proxy is off",
+            CompanionLocale.ZH to "已同步，但代理未开启",
+            CompanionLocale.DE to "Synchronisiert, aber der Proxy ist aus",
+            CompanionLocale.FR to "Synchronisé, mais le proxy est désactivé",
+            CompanionLocale.ES to "Sincronizado, pero el proxy está desactivado",
+            CompanionLocale.RU to "Синхронизировано, но прокси выключен",
+        ),
+        L10nKey.DEVICE_SYNC_PROXY_NEEDS_PERMISSION to mapOf(
+            CompanionLocale.EN to "Synced, but the proxy still needs permission",
+            CompanionLocale.ZH to "已同步，但代理尚未获得授权",
+            CompanionLocale.DE to "Synchronisiert, aber dem Proxy fehlt die Berechtigung",
+            CompanionLocale.FR to "Synchronisé, mais il manque l’autorisation pour le proxy",
+            CompanionLocale.ES to "Sincronizado, pero falta el permiso para el proxy",
+            CompanionLocale.RU to "Синхронизировано, но для прокси нет разрешения",
         ),
         L10nKey.DEVICE_SYNC_UNPAIRED to mapOf(
             CompanionLocale.EN to "Not paired yet — scan Shirabe Pairing QR to enable zero-MAC auto-registration.",
